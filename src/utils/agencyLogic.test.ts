@@ -15,10 +15,17 @@ import {
   renderTemplateMessage,
   resolveOrderPrice,
   formatPackagePrice,
+  isValidActionTokenFormat,
+  isValidSenderEmail,
   sanitizeCsvCell,
   validateUsername,
 } from './agencyLogic';
-import { generateStrongTemporaryPassword } from '../../server/auth';
+import {
+  ActionRateLimiter,
+  generateActionToken,
+  generateStrongTemporaryPassword,
+  hashActionToken,
+} from '../../server/auth';
 
 test('resolveOrderPrice honors custom price overrides and defaults to fixed INR total', () => {
   assert.deepEqual(resolveOrderPrice(95000, [12000], undefined), {
@@ -236,6 +243,45 @@ test('generateStrongTemporaryPassword returns unique strong random passwords wit
   }
   assert.equal(sample.size, 20);
   assert.equal(generateStrongTemporaryPassword(8).length, 12);
+});
+
+test('generateActionToken and hashActionToken create unique SHA-256 hashed 64-hex tokens', () => {
+  const a = generateActionToken();
+  const b = generateActionToken();
+  assert.notEqual(a.rawToken, b.rawToken);
+  assert.notEqual(a.tokenHash, b.tokenHash);
+  assert.notEqual(a.rawToken, a.tokenHash);
+  assert.equal(isValidActionTokenFormat(a.rawToken), true);
+  assert.equal(isValidActionTokenFormat('short'), false);
+  assert.equal(hashActionToken(a.rawToken), a.tokenHash);
+});
+
+test('ActionRateLimiter enforces cooldown, window caps, expiry, and per-key isolation', () => {
+  const limiter = new ActionRateLimiter({
+    cooldownMs: 60_000,
+    maxPerWindow: 2,
+    windowMs: 600_000,
+  });
+  const t0 = 1_000_000;
+  assert.equal(limiter.checkAndConsume('a@example.com', t0).allowed, true);
+  // Cooldown blocks immediate retry
+  assert.equal(limiter.checkAndConsume('a@example.com', t0 + 10_000).allowed, false);
+  // Different key is isolated
+  assert.equal(limiter.checkAndConsume('b@example.com', t0 + 10_000).allowed, true);
+  // After cooldown, 2nd send allowed
+  assert.equal(limiter.checkAndConsume('a@example.com', t0 + 61_000).allowed, true);
+  // After cooldown again, window cap (2 per 10min) still blocks
+  assert.equal(limiter.checkAndConsume('a@example.com', t0 + 130_000).allowed, false);
+  // Once window expires, allowed again
+  assert.equal(limiter.checkAndConsume('a@example.com', t0 + 601_000).allowed, true);
+});
+
+test('isValidSenderEmail accepts plain and display-name sender formats and rejects invalid values', () => {
+  assert.equal(isValidSenderEmail('noreply@prgzsolvey.in'), true);
+  assert.equal(isValidSenderEmail('PRGZ SOLVEY <noreply@prgzsolvey.in>'), true);
+  assert.equal(isValidSenderEmail(''), false);
+  assert.equal(isValidSenderEmail('not-an-email'), false);
+  assert.equal(isValidSenderEmail('PRGZ <>'), false);
 });
 
 

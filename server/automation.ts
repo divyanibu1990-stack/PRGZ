@@ -1,30 +1,97 @@
+import fs from 'node:fs';
+import path from 'node:path';
 import type {
   AutomationChannel,
   AutomationEvent,
   AutomationLog,
+  EmailProviderStatus,
   OrderRecord,
 } from '../src/shared/types';
 import {
   buildWhatsAppLink,
   formatCurrency,
   formatDateShort,
+  isValidSenderEmail,
   normalizePhoneForWhatsApp,
   renderTemplateMessage,
 } from '../src/utils/agencyLogic';
 import { makeId, type DatabaseSchema } from './db';
 
+const DEFAULT_FALLBACK_FROM = 'orders@prgzsolvey.agency';
+
+export interface EmailSendResult {
+  ok: boolean;
+  mode: 'live' | 'mock' | 'unconfigured';
+  status?: number;
+  providerId?: string;
+  error?: string;
+}
+
+export function getEmailProviderStatus(): EmailProviderStatus {
+  const apiKeySet = Boolean(process.env.RESEND_API_KEY?.trim());
+  const rawFrom = process.env.EMAIL_FROM?.trim() || '';
+  const emailFromConfigured = Boolean(rawFrom);
+  const emailFrom = rawFrom || DEFAULT_FALLBACK_FROM;
+  const emailFromValid = isValidSenderEmail(emailFrom);
+  const usingDefaultFrom = !emailFromConfigured;
+  const mockMode = Boolean(process.env.PRGZ_MOCK_EMAIL_FILE?.trim());
+
+  const setupInstructions: string[] = [];
+  if (!apiKeySet) {
+    setupInstructions.push(
+      'Create an API key in Resend (https://resend.com/api-keys) and set RESEND_API_KEY in your server environment secrets.'
+    );
+  }
+  if (!emailFromConfigured) {
+    setupInstructions.push(
+      `Set EMAIL_FROM to a sender address on your verified Resend domain (currently falling back to "${DEFAULT_FALLBACK_FROM}", which Resend will reject unless that domain is verified).`
+    );
+  } else if (!emailFromValid) {
+    setupInstructions.push(
+      'Fix EMAIL_FROM format. Use either "noreply@yourdomain.com" or "PRGZ SOLVEY <noreply@yourdomain.com>".'
+    );
+  } else {
+    setupInstructions.push(
+      'Ensure the domain used in EMAIL_FROM is verified in Resend (SPF & DKIM DNS records active).'
+    );
+  }
+  if (mockMode) {
+    setupInstructions.push(
+      'Mock email capture mode is active (PRGZ_MOCK_EMAIL_FILE is set). No live emails are being transmitted.'
+    );
+  }
+
+  const configured = apiKeySet && emailFromConfigured && emailFromValid;
+
+  return {
+    configured,
+    apiKeySet,
+    emailFrom,
+    emailFromConfigured,
+    emailFromValid,
+    usingDefaultFrom,
+    mockMode,
+    setupInstructions: configured && !mockMode ? [] : setupInstructions,
+  };
+}
+
 export function getAutomationConfigStatus(): {
   whatsappLive: boolean;
   emailLive: boolean;
   emailFrom: string;
+  emailStatus: EmailProviderStatus;
 } {
   const whatsappLive = Boolean(
     process.env.WHATSAPP_API_TOKEN?.trim() &&
       process.env.WHATSAPP_PHONE_NUMBER_ID?.trim()
   );
-  const emailLive = Boolean(process.env.RESEND_API_KEY?.trim());
-  const emailFrom = process.env.EMAIL_FROM?.trim() || 'orders@prgzsolvey.agency';
-  return { whatsappLive, emailLive, emailFrom };
+  const emailStatus = getEmailProviderStatus();
+  return {
+    whatsappLive,
+    emailLive: emailStatus.configured || emailStatus.mockMode,
+    emailFrom: emailStatus.emailFrom,
+    emailStatus,
+  };
 }
 
 async function sendWhatsAppCloudMessage(
@@ -58,34 +125,166 @@ async function sendWhatsAppCloudMessage(
   return { ok: true };
 }
 
-async function sendResendEmail(
+export async function sendResendEmail(
   to: string,
   subject: string,
   text: string
-): Promise<{ ok: boolean; error?: string }> {
+): Promise<EmailSendResult> {
+  const mockFile = process.env.PRGZ_MOCK_EMAIL_FILE?.trim();
+  const status = getEmailProviderStatus();
+
+  // Optional isolated test capture mode (never active unless PRGZ_MOCK_EMAIL_FILE is explicitly set)
+  if (mockFile) {
+    try {
+      const resolved = path.resolve(mockFile);
+      const dir = path.dirname(resolved);
+      if (!fs.existsSync(dir)) {
+        fs.mkdirSync(dir, { recursive: true });
+      }
+      const record = {
+        id: makeId('mockmail'),
+        from: status.emailFrom,
+        to,
+        subject,
+        text,
+        createdAt: new Date().toISOString(),
+      };
+      fs.appendFileSync(resolved, JSON.stringify(record) + '\n', 'utf8');
+      return { ok: true, mode: 'mock', status: 200, providerId: record.id };
+    } catch (err) {
+      return {
+        ok: false,
+        mode: 'mock',
+        error: err instanceof Error ? err.message : 'Unable to write mock email capture.',
+      };
+    }
+  }
+
   const apiKey = process.env.RESEND_API_KEY?.trim();
-  const from = process.env.EMAIL_FROM?.trim() || 'orders@prgzsolvey.agency';
   if (!apiKey) {
-    return { ok: false, error: 'Missing Resend API key.' };
+    return {
+      ok: false,
+      mode: 'unconfigured',
+      error: 'RESEND_API_KEY is not configured on the server.',
+    };
   }
-  const res = await fetch('https://api.resend.com/emails', {
-    method: 'POST',
-    headers: {
-      Authorization: `Bearer ${apiKey}`,
-      'Content-Type': 'application/json',
-    },
-    body: JSON.stringify({
-      from,
-      to: [to],
-      subject,
-      text,
-    }),
-  });
-  if (!res.ok) {
-    const body = await res.text().catch(() => '');
-    return { ok: false, error: `Email API error (${res.status}): ${body.slice(0, 160)}` };
+  if (!status.emailFromConfigured) {
+    return {
+      ok: false,
+      mode: 'unconfigured',
+      error: 'EMAIL_FROM is not configured. Set EMAIL_FROM to a verified Resend sender address.',
+    };
   }
-  return { ok: true };
+  if (!status.emailFromValid) {
+    return {
+      ok: false,
+      mode: 'unconfigured',
+      error: `EMAIL_FROM ("${status.emailFrom}") is not a valid sender address format.`,
+    };
+  }
+
+  try {
+    const res = await fetch('https://api.resend.com/emails', {
+      method: 'POST',
+      headers: {
+        Authorization: `Bearer ${apiKey}`,
+        'Content-Type': 'application/json',
+      },
+      body: JSON.stringify({
+        from: status.emailFrom,
+        to: [to],
+        subject,
+        text,
+      }),
+    });
+
+    const rawText = await res.text().catch(() => '');
+    let parsed: Record<string, unknown> | null = null;
+    try {
+      parsed = rawText ? (JSON.parse(rawText) as Record<string, unknown>) : null;
+    } catch {
+      parsed = null;
+    }
+
+    if (!res.ok) {
+      const apiMsg =
+        (parsed && typeof parsed.message === 'string' && parsed.message) ||
+        (parsed && typeof parsed.name === 'string' && parsed.name) ||
+        rawText.slice(0, 200) ||
+        `HTTP ${res.status}`;
+      return {
+        ok: false,
+        mode: 'live',
+        status: res.status,
+        error: `Resend rejected email (${res.status}): ${apiMsg}`,
+      };
+    }
+
+    const providerId =
+      parsed && typeof parsed.id === 'string' ? parsed.id : undefined;
+    return {
+      ok: true,
+      mode: 'live',
+      status: res.status,
+      providerId,
+    };
+  } catch (err) {
+    return {
+      ok: false,
+      mode: 'live',
+      error: `Network error calling Resend: ${err instanceof Error ? err.message : 'Unknown error'}`,
+    };
+  }
+}
+
+export async function sendVerificationEmail(params: {
+  to: string;
+  name: string;
+  verifyUrl: string;
+  expiresHours: number;
+}): Promise<EmailSendResult> {
+  const subject = 'PRGZ SOLVEY · Verify your email address';
+  const text = [
+    `Hello ${params.name},`,
+    '',
+    'Thank you for creating your PRGZ SOLVEY Client Portal account.',
+    'Please verify your email address using the single-use link below:',
+    '',
+    params.verifyUrl,
+    '',
+    `This verification link expires in ${params.expiresHours} hours and can only be used once.`,
+    'For your security, we never send passwords by email.',
+    '',
+    'If you did not create this account, you can safely ignore this message.',
+    '',
+    'PRGZ SOLVEY Team',
+  ].join('\n');
+  return sendResendEmail(params.to, subject, text);
+}
+
+export async function sendPasswordResetEmail(params: {
+  to: string;
+  name: string;
+  resetUrl: string;
+  expiresMinutes: number;
+}): Promise<EmailSendResult> {
+  const subject = 'PRGZ SOLVEY · Reset your password';
+  const text = [
+    `Hello ${params.name},`,
+    '',
+    'We received a request to reset the password for your PRGZ SOLVEY Client Portal account.',
+    'Use the single-use link below to choose a new password:',
+    '',
+    params.resetUrl,
+    '',
+    `This link expires in ${params.expiresMinutes} minutes and can only be used once.`,
+    'For your security, we never send passwords by email.',
+    '',
+    'If you did not request a password reset, you can safely ignore this email. Your password will remain unchanged.',
+    '',
+    'PRGZ SOLVEY Team',
+  ].join('\n');
+  return sendResendEmail(params.to, subject, text);
 }
 
 export async function dispatchAutomationsForEvent(

@@ -59,6 +59,68 @@ export function generateStrongTemporaryPassword(length = 16): string {
   return chars.join('');
 }
 
+export function hashActionToken(rawToken: string): string {
+  return crypto.createHash('sha256').update(rawToken, 'utf8').digest('hex');
+}
+
+export function generateActionToken(): { rawToken: string; tokenHash: string } {
+  const rawToken = crypto.randomBytes(32).toString('hex');
+  return { rawToken, tokenHash: hashActionToken(rawToken) };
+}
+
+export class ActionRateLimiter {
+  private readonly cooldownMs: number;
+  private readonly maxPerWindow: number;
+  private readonly windowMs: number;
+  private readonly lastSent = new Map<string, number>();
+  private readonly hits = new Map<string, number[]>();
+
+  constructor(options: { cooldownMs: number; maxPerWindow: number; windowMs: number }) {
+    this.cooldownMs = options.cooldownMs;
+    this.maxPerWindow = options.maxPerWindow;
+    this.windowMs = options.windowMs;
+  }
+
+  checkAndConsume(key: string, now = Date.now()): { allowed: boolean; retryAfterSec: number } {
+    const prevLast = this.lastSent.get(key) ?? 0;
+    if (this.cooldownMs > 0 && now - prevLast < this.cooldownMs) {
+      return {
+        allowed: false,
+        retryAfterSec: Math.max(1, Math.ceil((this.cooldownMs - (now - prevLast)) / 1000)),
+      };
+    }
+
+    const windowStart = now - this.windowMs;
+    const recent = (this.hits.get(key) || []).filter((ts) => ts > windowStart);
+    if (recent.length >= this.maxPerWindow) {
+      const oldest = recent[0] ?? now;
+      return {
+        allowed: false,
+        retryAfterSec: Math.max(1, Math.ceil((oldest + this.windowMs - now) / 1000)),
+      };
+    }
+
+    recent.push(now);
+    this.hits.set(key, recent);
+    this.lastSent.set(key, now);
+
+    // Opportunistic pruning
+    if (this.hits.size > 5000) {
+      for (const [k, list] of this.hits.entries()) {
+        const kept = list.filter((ts) => ts > windowStart);
+        if (kept.length === 0) {
+          this.hits.delete(k);
+          this.lastSent.delete(k);
+        } else {
+          this.hits.set(k, kept);
+        }
+      }
+    }
+
+    return { allowed: true, retryAfterSec: 0 };
+  }
+}
+
 export function hashPassword(plain: string): string {
   const salt = crypto.randomBytes(16).toString('hex');
   const derived = crypto.scryptSync(plain, salt, 64).toString('hex');

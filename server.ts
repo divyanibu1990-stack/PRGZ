@@ -20,6 +20,7 @@ import {
   evaluateGuestOrderClaim,
   formatCurrency,
   getAutomationEventsForStatusChange,
+  isValidActionTokenFormat,
   isValidHttpUrl,
   ORDER_STATUS_LABELS,
   resolveOrderPrice,
@@ -27,8 +28,11 @@ import {
   validateUsername,
 } from './src/utils/agencyLogic';
 import {
+  ActionRateLimiter,
   extractBearerToken,
+  generateActionToken,
   generateStrongTemporaryPassword,
+  hashActionToken,
   hashPassword,
   optionalAuth,
   requireAdmin,
@@ -46,11 +50,16 @@ import {
   recalculateCustomerStats,
   saveDb,
   toPublicCustomer,
+  type EmailTokenPurpose,
   type StoredCustomer,
 } from './server/db';
 import {
   dispatchAutomationsForEvent,
   getAutomationConfigStatus,
+  getEmailProviderStatus,
+  sendPasswordResetEmail,
+  sendResendEmail,
+  sendVerificationEmail,
 } from './server/automation';
 
 const PORT = Number(process.env.PORT) || 3000;
@@ -84,6 +93,47 @@ const adminPasswordSchema = z.object({
 const changePasswordSchema = z.object({
   currentPassword: z.string().min(1, 'Enter your current or temporary password.').max(120),
   newPassword: z.string().min(6, 'New password must be at least 6 characters.').max(120),
+});
+
+const emailOnlySchema = z.object({
+  email: z.string().trim().email('Enter a valid email address.').max(150),
+});
+
+const tokenOnlySchema = z.object({
+  token: z.string().trim().min(16, 'Invalid verification token.').max(200),
+});
+
+const resetPasswordByTokenSchema = z.object({
+  token: z.string().trim().min(16, 'Invalid reset token.').max(200),
+  newPassword: z.string().min(6, 'New password must be at least 6 characters.').max(120),
+});
+
+const testEmailSchema = z.object({
+  to: z.string().trim().email('Enter a valid recipient email address.').max(150),
+});
+
+const VERIFY_TOKEN_TTL_HOURS = 24;
+const RESET_TOKEN_TTL_MINUTES = 30;
+
+const verifyEmailLimiter = new ActionRateLimiter({
+  cooldownMs: 60 * 1000,
+  maxPerWindow: 5,
+  windowMs: 15 * 60 * 1000,
+});
+const verifyIpLimiter = new ActionRateLimiter({
+  cooldownMs: 0,
+  maxPerWindow: 15,
+  windowMs: 15 * 60 * 1000,
+});
+const resetEmailLimiter = new ActionRateLimiter({
+  cooldownMs: 60 * 1000,
+  maxPerWindow: 5,
+  windowMs: 15 * 60 * 1000,
+});
+const resetIpLimiter = new ActionRateLimiter({
+  cooldownMs: 0,
+  maxPerWindow: 15,
+  windowMs: 15 * 60 * 1000,
 });
 
 const createOrderSchema = z.object({
@@ -317,7 +367,103 @@ function toAuthCustomerUser(customer: StoredCustomer) {
     phone: customer.phone,
     company: customer.company,
     mustChangePassword: Boolean(customer.passwordHash && customer.mustChangePassword),
+    emailVerified: Boolean(customer.emailVerified),
   };
+}
+
+function getClientIpKey(req: Request): string {
+  const fwd = (req.headers['x-forwarded-for'] as string | undefined)?.split(',')[0]?.trim();
+  return fwd || req.ip || req.socket.remoteAddress || 'unknown';
+}
+
+function getAppBaseUrl(req: Request): string {
+  const configured = process.env.APP_URL?.trim();
+  if (configured && isValidHttpUrl(configured) && !configured.includes('MY_APP_URL')) {
+    return configured.replace(/\/+$/, '');
+  }
+  const rawProto =
+    (req.headers['x-forwarded-proto'] as string | undefined)?.split(',')[0]?.trim() ||
+    req.protocol ||
+    'http';
+  const proto = rawProto === 'https' ? 'https' : 'http';
+  const rawHost =
+    (req.headers['x-forwarded-host'] as string | undefined)?.split(',')[0]?.trim() ||
+    req.get('host') ||
+    `localhost:${PORT}`;
+  const safeHost = rawHost.replace(/[^a-zA-Z0-9.:[\]-]/g, '');
+  return `${proto}://${safeHost || `localhost:${PORT}`}`;
+}
+
+function issueEmailActionToken(
+  db: ReturnType<typeof loadDb>,
+  params: {
+    purpose: EmailTokenPurpose;
+    customer: StoredCustomer;
+    ttlMs: number;
+  }
+): string {
+  const nowMs = Date.now();
+  const nowIso = new Date(nowMs).toISOString();
+  if (!Array.isArray(db.emailTokens)) db.emailTokens = [];
+
+  // Prune expired tokens older than 48h and invalidate prior unused tokens for same customer+purpose
+  const pruneCutoff = nowMs - 48 * 60 * 60 * 1000;
+  db.emailTokens = db.emailTokens.filter((t) => Date.parse(t.expiresAt) > pruneCutoff);
+  for (const existing of db.emailTokens) {
+    if (
+      existing.customerId === params.customer.id &&
+      existing.purpose === params.purpose &&
+      !existing.usedAt
+    ) {
+      existing.usedAt = nowIso;
+    }
+  }
+
+  const { rawToken, tokenHash } = generateActionToken();
+  db.emailTokens.push({
+    id: makeId('etok'),
+    purpose: params.purpose,
+    customerId: params.customer.id,
+    email: params.customer.email.toLowerCase(),
+    tokenHash,
+    expiresAt: new Date(nowMs + params.ttlMs).toISOString(),
+    createdAt: nowIso,
+  });
+  return rawToken;
+}
+
+function consumeEmailActionToken(
+  db: ReturnType<typeof loadDb>,
+  rawToken: string,
+  purpose: EmailTokenPurpose
+): StoredCustomer | null {
+  if (!isValidActionTokenFormat(rawToken)) return null;
+  if (!Array.isArray(db.emailTokens) || db.emailTokens.length === 0) return null;
+  const nowMs = Date.now();
+  const nowIso = new Date(nowMs).toISOString();
+  const candidateHash = hashActionToken(rawToken.trim());
+
+  const record = db.emailTokens.find(
+    (t) => t.purpose === purpose && safeCompareStrings(t.tokenHash, candidateHash)
+  );
+  if (!record || record.usedAt) return null;
+  if (Date.parse(record.expiresAt) <= nowMs) return null;
+
+  const customer = db.customers.find(
+    (c) =>
+      c.id === record.customerId &&
+      Boolean(c.passwordHash) &&
+      c.email.trim().toLowerCase() === record.email.toLowerCase()
+  );
+  if (!customer) return null;
+
+  // Invalidate this and any other unused tokens of the same purpose for this customer (strict single-use)
+  for (const t of db.emailTokens) {
+    if (t.customerId === customer.id && t.purpose === purpose && !t.usedAt) {
+      t.usedAt = nowIso;
+    }
+  }
+  return customer;
 }
 
 async function startServer() {
@@ -513,12 +659,25 @@ async function startServer() {
           totalSpent: 0,
           hasAccount: true,
           mustChangePassword: false,
+          emailVerified: false,
           passwordHash: hashPassword(input.accountPassword),
           tokenVersion: 0,
           createdAt: new Date().toISOString(),
           lastActiveAt: new Date().toISOString(),
         };
         db.customers.unshift(customer);
+        const verifyToken = issueEmailActionToken(db, {
+          purpose: 'verify_email',
+          customer,
+          ttlMs: VERIFY_TOKEN_TTL_HOURS * 60 * 60 * 1000,
+        });
+        const verifyUrl = `${getAppBaseUrl(req)}/verify-email?token=${encodeURIComponent(verifyToken)}`;
+        void sendVerificationEmail({
+          to: customer.email,
+          name: customer.name,
+          verifyUrl,
+          expiresHours: VERIFY_TOKEN_TTL_HOURS,
+        }).catch(() => {});
         issuedToken = signToken({
           sub: customer.id,
           role: 'customer',
@@ -796,7 +955,7 @@ async function startServer() {
   });
 
   // --- Customer Auth ---
-  app.post('/api/auth/register', (req: Request, res: Response) => {
+  app.post('/api/auth/register', async (req: Request, res: Response) => {
     const parsed = registerSchema.safeParse(req.body);
     if (!parsed.success) {
       res.status(400).json({ error: parsed.error.issues[0]?.message || 'Invalid registration data.' });
@@ -858,6 +1017,8 @@ async function startServer() {
       customer.passwordHash = passwordHash;
       customer.hasAccount = true;
       customer.mustChangePassword = false;
+      customer.emailVerified = false;
+      delete customer.emailVerifiedAt;
       customer.tokenVersion = (customer.tokenVersion ?? 0) + 1;
       customer.lastActiveAt = now;
     } else {
@@ -874,6 +1035,7 @@ async function startServer() {
         totalSpent: 0,
         hasAccount: true,
         mustChangePassword: false,
+        emailVerified: false,
         passwordHash,
         tokenVersion: 0,
         createdAt: now,
@@ -927,7 +1089,20 @@ async function startServer() {
       recalculateCustomerStats(db, customer.id);
     }
 
+    const rawVerifyToken = issueEmailActionToken(db, {
+      purpose: 'verify_email',
+      customer,
+      ttlMs: VERIFY_TOKEN_TTL_HOURS * 60 * 60 * 1000,
+    });
     saveDb(db);
+
+    const verifyUrl = `${getAppBaseUrl(req)}/verify-email?token=${encodeURIComponent(rawVerifyToken)}`;
+    const mailResult = await sendVerificationEmail({
+      to: customer.email,
+      name: customer.name,
+      verifyUrl,
+      expiresHours: VERIFY_TOKEN_TTL_HOURS,
+    });
 
     setNoStoreHeaders(res);
     const token = signToken({
@@ -941,7 +1116,179 @@ async function startServer() {
     res.status(201).json({
       token,
       linkedOrdersCount,
+      verificationEmailSent: mailResult.ok,
       user: toAuthCustomerUser(customer),
+    });
+  });
+
+  app.post('/api/auth/verify-email', (req: Request, res: Response) => {
+    setNoStoreHeaders(res);
+    const parsed = tokenOnlySchema.safeParse(req.body);
+    if (!parsed.success) {
+      res.status(400).json({ error: 'Invalid or missing verification token.' });
+      return;
+    }
+    const db = loadDb();
+    const customer = consumeEmailActionToken(db, parsed.data.token, 'verify_email');
+    if (!customer) {
+      res.status(400).json({
+        error: 'This verification link is invalid, expired, or has already been used.',
+      });
+      return;
+    }
+    customer.emailVerified = true;
+    customer.emailVerifiedAt = new Date().toISOString();
+    customer.lastActiveAt = customer.emailVerifiedAt;
+    saveDb(db);
+    res.json({
+      verified: true,
+      message: 'Your email address has been verified.',
+    });
+  });
+
+  app.post(
+    '/api/auth/resend-verification',
+    optionalAuth,
+    async (req: AuthenticatedRequest, res: Response) => {
+      setNoStoreHeaders(res);
+      let rawEmail = typeof req.body?.email === 'string' ? req.body.email.trim() : '';
+      const db = loadDb();
+
+      if (!rawEmail && req.user?.role === 'customer') {
+        const sessionCust = assertValidCustomerSession(db, req.user);
+        if (sessionCust) {
+          rawEmail = sessionCust.email;
+        }
+      }
+
+      const parsed = emailOnlySchema.safeParse({ email: rawEmail });
+      if (!parsed.success) {
+        res.status(400).json({ error: 'Enter a valid email address.' });
+        return;
+      }
+
+      const emailNorm = parsed.data.email.toLowerCase();
+      const ipKey = getClientIpKey(req);
+      const emailCheck = verifyEmailLimiter.checkAndConsume(`verify:${emailNorm}`);
+      const ipCheck = verifyIpLimiter.checkAndConsume(`verify-ip:${ipKey}`);
+      if (!emailCheck.allowed || !ipCheck.allowed) {
+        const retry = Math.max(emailCheck.retryAfterSec, ipCheck.retryAfterSec, 1);
+        res.setHeader('Retry-After', String(retry));
+        res.status(429).json({
+          error: `Please wait ${retry} seconds before requesting another verification email.`,
+          retryAfterSec: retry,
+        });
+        return;
+      }
+
+      const customer = db.customers.find(
+        (c) =>
+          Boolean(c.passwordHash) &&
+          !c.emailVerified &&
+          c.email.trim().toLowerCase() === emailNorm
+      );
+
+      if (customer) {
+        const rawVerifyToken = issueEmailActionToken(db, {
+          purpose: 'verify_email',
+          customer,
+          ttlMs: VERIFY_TOKEN_TTL_HOURS * 60 * 60 * 1000,
+        });
+        saveDb(db);
+        const verifyUrl = `${getAppBaseUrl(req)}/verify-email?token=${encodeURIComponent(rawVerifyToken)}`;
+        await sendVerificationEmail({
+          to: customer.email,
+          name: customer.name,
+          verifyUrl,
+          expiresHours: VERIFY_TOKEN_TTL_HOURS,
+        }).catch(() => {});
+      }
+
+      // Non-enumerating response: identical whether account exists, is verified, or not
+      res.json({
+        ok: true,
+        message:
+          'If an unverified account exists for that email address, a verification link has been sent.',
+      });
+    }
+  );
+
+  app.post('/api/auth/forgot-password', async (req: Request, res: Response) => {
+    setNoStoreHeaders(res);
+    const parsed = emailOnlySchema.safeParse(req.body);
+    if (!parsed.success) {
+      res.status(400).json({ error: 'Enter a valid email address.' });
+      return;
+    }
+
+    const emailNorm = parsed.data.email.toLowerCase();
+    const ipKey = getClientIpKey(req);
+    const emailCheck = resetEmailLimiter.checkAndConsume(`reset:${emailNorm}`);
+    const ipCheck = resetIpLimiter.checkAndConsume(`reset-ip:${ipKey}`);
+    if (!emailCheck.allowed || !ipCheck.allowed) {
+      const retry = Math.max(emailCheck.retryAfterSec, ipCheck.retryAfterSec, 1);
+      res.setHeader('Retry-After', String(retry));
+      res.status(429).json({
+        error: `Please wait ${retry} seconds before requesting another password reset email.`,
+        retryAfterSec: retry,
+      });
+      return;
+    }
+
+    const db = loadDb();
+    const customer = db.customers.find(
+      (c) => Boolean(c.passwordHash) && c.email.trim().toLowerCase() === emailNorm
+    );
+
+    if (customer) {
+      const rawResetToken = issueEmailActionToken(db, {
+        purpose: 'password_reset',
+        customer,
+        ttlMs: RESET_TOKEN_TTL_MINUTES * 60 * 1000,
+      });
+      saveDb(db);
+      const resetUrl = `${getAppBaseUrl(req)}/reset-password?token=${encodeURIComponent(rawResetToken)}`;
+      await sendPasswordResetEmail({
+        to: customer.email,
+        name: customer.name,
+        resetUrl,
+        expiresMinutes: RESET_TOKEN_TTL_MINUTES,
+      }).catch(() => {});
+    }
+
+    // Non-enumerating response: identical whether account exists or not
+    res.json({
+      ok: true,
+      message: 'If an account exists for that email address, a password reset link has been sent.',
+    });
+  });
+
+  app.post('/api/auth/reset-password', (req: Request, res: Response) => {
+    setNoStoreHeaders(res);
+    const parsed = resetPasswordByTokenSchema.safeParse(req.body);
+    if (!parsed.success) {
+      res.status(400).json({
+        error: parsed.error.issues[0]?.message || 'Invalid password reset request.',
+      });
+      return;
+    }
+    const db = loadDb();
+    const customer = consumeEmailActionToken(db, parsed.data.token, 'password_reset');
+    if (!customer) {
+      res.status(400).json({
+        error: 'This password reset link is invalid, expired, or has already been used.',
+      });
+      return;
+    }
+    customer.passwordHash = hashPassword(parsed.data.newPassword);
+    customer.mustChangePassword = false;
+    customer.tokenVersion = (customer.tokenVersion ?? 0) + 1;
+    customer.lastActiveAt = new Date().toISOString();
+    saveDb(db);
+
+    res.json({
+      ok: true,
+      message: 'Your password has been reset. You can now sign in with your new password.',
     });
   });
 
@@ -1591,6 +1938,57 @@ async function startServer() {
       });
     }
   );
+
+  app.get('/api/admin/email/status', requireAdmin, (_req: AuthenticatedRequest, res: Response) => {
+    setNoStoreHeaders(res);
+    res.json({ status: getEmailProviderStatus() });
+  });
+
+  app.post('/api/admin/email/test', requireAdmin, async (req: AuthenticatedRequest, res: Response) => {
+    setNoStoreHeaders(res);
+    const parsed = testEmailSchema.safeParse(req.body);
+    if (!parsed.success) {
+      res.status(400).json({ error: parsed.error.issues[0]?.message || 'Enter a valid email address.' });
+      return;
+    }
+    const providerStatus = getEmailProviderStatus();
+    const result = await sendResendEmail(
+      parsed.data.to,
+      'PRGZ SOLVEY · Test Email Delivery',
+      [
+        'Hello,',
+        '',
+        'This is a test email triggered from your PRGZ SOLVEY Owner Website.',
+        'If you received this message, your Resend email integration is working correctly.',
+        '',
+        `Sender: ${providerStatus.emailFrom}`,
+        `Timestamp: ${new Date().toISOString()}`,
+      ].join('\n')
+    );
+
+    if (!result.ok) {
+      res.status(result.mode === 'unconfigured' ? 400 : 502).json({
+        ok: false,
+        mode: result.mode,
+        status: result.status,
+        error: result.error || 'Email delivery failed.',
+        providerStatus,
+      });
+      return;
+    }
+
+    res.json({
+      ok: true,
+      mode: result.mode,
+      status: result.status,
+      providerId: result.providerId,
+      message:
+        result.mode === 'mock'
+          ? `Captured test email in mock mode (${result.providerId}).`
+          : `Test email accepted by Resend${result.providerId ? ` (ID: ${result.providerId})` : ''}.`,
+      providerStatus,
+    });
+  });
 
   app.post('/api/admin/services', requireAdmin, (req: AuthenticatedRequest, res: Response) => {
     const parsed = servicePayloadSchema.safeParse(req.body);

@@ -35,6 +35,7 @@ import type {
   AutomationLog,
   AutomationTemplate,
   CustomerRecord,
+  EmailProviderStatus,
   InquiryRecord,
   OrderRecord,
   OrderStatus,
@@ -97,7 +98,12 @@ export function AdminDashboard({
   const [templates, setTemplates] = useState<AutomationTemplate[]>([]);
   const [automationLogs, setAutomationLogs] = useState<AutomationLog[]>([]);
   const [inquiries, setInquiries] = useState<InquiryRecord[]>([]);
-  const [automationConfig, setAutomationConfig] = useState({
+  const [automationConfig, setAutomationConfig] = useState<{
+    whatsappLive: boolean;
+    emailLive: boolean;
+    emailFrom: string;
+    emailStatus?: EmailProviderStatus;
+  }>({
     whatsappLive: false,
     emailLive: false,
     emailFrom: 'orders@prgzsolvey.agency',
@@ -167,7 +173,12 @@ export function AdminDashboard({
         templates: AutomationTemplate[];
         automationLogs: AutomationLog[];
         inquiries: InquiryRecord[];
-        automationConfig: { whatsappLive: boolean; emailLive: boolean; emailFrom: string };
+        automationConfig: {
+          whatsappLive: boolean;
+          emailLive: boolean;
+          emailFrom: string;
+          emailStatus?: EmailProviderStatus;
+        };
       }>('/api/admin/dashboard');
       setStats(data.stats);
       setOrders(data.orders);
@@ -244,11 +255,12 @@ export function AdminDashboard({
 
   function handleExportCustomers() {
     const csv = buildCsvDocument(
-      ['Name', 'Username', 'Email', 'Phone', 'Company', 'Country', 'Account', 'Orders', 'Total Spent', 'Notes'],
+      ['Name', 'Username', 'Email', 'Email Verified', 'Phone', 'Company', 'Country', 'Account', 'Orders', 'Total Spent', 'Notes'],
       customers.map((c) => [
         c.name,
         c.username || '',
         c.email,
+        c.hasAccount ? (c.emailVerified ? 'Yes' : 'No') : '—',
         c.phone,
         c.company,
         c.country,
@@ -1135,7 +1147,12 @@ export function AdminDashboard({
                               )}
                             </td>
                             <td className="px-4 py-3 text-[#d8def0] whitespace-nowrap">
-                              {c.email}
+                              <p>{c.email}</p>
+                              {c.hasAccount && (
+                                <p className={`text-[10px] ${c.emailVerified ? 'text-[#34d399]' : 'text-[#98a2b8]'}`}>
+                                  {c.emailVerified ? 'Email verified' : 'Email unverified'}
+                                </p>
+                              )}
                             </td>
                             <td className="px-4 py-3 whitespace-nowrap">
                               <span className={`font-medium ${accountStatusColor}`}>
@@ -1442,6 +1459,14 @@ export function AdminDashboard({
             config={automationConfig}
             onTemplateUpdated={(tpl) =>
               setTemplates((prev) => prev.map((t) => (t.id === tpl.id ? tpl : t)))
+            }
+            onEmailStatusRefreshed={(emailStatus) =>
+              setAutomationConfig((prev) => ({
+                ...prev,
+                emailFrom: emailStatus.emailFrom,
+                emailLive: emailStatus.configured || emailStatus.mockMode,
+                emailStatus,
+              }))
             }
           />
         )}

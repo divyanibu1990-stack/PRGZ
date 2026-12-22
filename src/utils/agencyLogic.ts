@@ -170,6 +170,20 @@ export function isValidHttpUrl(value: string): boolean {
   }
 }
 
+export function isValidSenderEmail(value: string): boolean {
+  const trimmed = value.trim();
+  if (!trimmed) return false;
+  const plainEmail = /^[^\s@<>]+@[^\s@<>]+\.[^\s@<>]+$/;
+  const displayEmail = /^[^<>]+<\s*([^\s@<>]+@[^\s@<>]+\.[^\s@<>]+)\s*>$/;
+  if (plainEmail.test(trimmed)) return true;
+  const match = displayEmail.exec(trimmed);
+  return Boolean(match && plainEmail.test(match[1]));
+}
+
+export function isValidActionTokenFormat(value: string): boolean {
+  return /^[a-f0-9]{64}$/i.test(value.trim());
+}
+
 export const RESERVED_USERNAMES = new Set([
   'admin',
   'administrator',

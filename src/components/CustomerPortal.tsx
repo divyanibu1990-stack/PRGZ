@@ -40,6 +40,8 @@ import { OrderStatusText, PaymentStatusText } from './StatusText';
 interface CustomerPortalProps {
   currentUser: AuthUser | null;
   initialLookup?: { orderNumber: string; email: string } | null;
+  initialEmailAction?: { type: 'verify-email' | 'reset-password'; token: string } | null;
+  onClearEmailAction?: () => void;
   onAuthChange: (user: AuthUser | null) => void;
   onStartProject: () => void;
   onOpenOwner?: () => void;
@@ -48,11 +50,13 @@ interface CustomerPortalProps {
 export function CustomerPortal({
   currentUser,
   initialLookup,
+  initialEmailAction,
+  onClearEmailAction,
   onAuthChange,
   onStartProject,
   onOpenOwner,
 }: CustomerPortalProps) {
-  const [authTab, setAuthTab] = useState<'login' | 'register' | 'lookup'>('login');
+  const [authTab, setAuthTab] = useState<'login' | 'register' | 'lookup' | 'forgot'>('login');
   const [lookupOrderNumber, setLookupOrderNumber] = useState(
     initialLookup?.orderNumber || ''
   );
@@ -88,6 +92,20 @@ export function CustomerPortal({
     newPassword: '',
     confirmPassword: '',
   });
+  const [forgotEmail, setForgotEmail] = useState('');
+  const [forgotNotice, setForgotNotice] = useState('');
+  const [verifyState, setVerifyState] = useState<{
+    status: 'idle' | 'verifying' | 'verified' | 'error';
+    message: string;
+  }>({ status: 'idle', message: '' });
+  const [resetByTokenForm, setResetByTokenForm] = useState({
+    newPassword: '',
+    confirmPassword: '',
+  });
+  const [resetByTokenDone, setResetByTokenDone] = useState('');
+  const [resendNotice, setResendNotice] = useState('');
+  const [resendingVerify, setResendingVerify] = useState(false);
+  const verifyAttemptedTokenRef = useRef<string | null>(null);
 
   const ordersRef = useRef<OrderRecord[]>([]);
   useEffect(() => {
@@ -223,6 +241,41 @@ export function CustomerPortal({
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [currentUser?.id, currentUser?.mustChangePassword, initialLookup?.orderNumber, initialLookup?.email]);
 
+  useEffect(() => {
+    if (
+      initialEmailAction?.type === 'verify-email' &&
+      initialEmailAction.token &&
+      verifyAttemptedTokenRef.current !== initialEmailAction.token
+    ) {
+      verifyAttemptedTokenRef.current = initialEmailAction.token;
+      setVerifyState({ status: 'verifying', message: 'Verifying your email address…' });
+      apiFetch<{ verified: boolean; message: string }>('/api/auth/verify-email', {
+        method: 'POST',
+        body: JSON.stringify({ token: initialEmailAction.token }),
+      })
+        .then((res) => {
+          setVerifyState({
+            status: 'verified',
+            message: res.message || 'Your email address has been verified.',
+          });
+          if (currentUser?.role === 'customer') {
+            onAuthChange({ ...currentUser, emailVerified: true });
+            setCustomer((prev) => (prev ? { ...prev, emailVerified: true } : prev));
+          }
+        })
+        .catch((err) => {
+          setVerifyState({
+            status: 'error',
+            message:
+              err instanceof Error
+                ? err.message
+                : 'This verification link is invalid, expired, or has already been used.',
+          });
+        });
+    }
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [initialEmailAction?.type, initialEmailAction?.token]);
+
   async function handleLookupSubmit(e: FormEvent) {
     e.preventDefault();
     await runOrderLookup(lookupOrderNumber, lookupEmail);
@@ -327,6 +380,7 @@ export function CustomerPortal({
         token: string;
         user: AuthUser;
         linkedOrdersCount?: number;
+        verificationEmailSent?: boolean;
       }>('/api/auth/register', {
         method: 'POST',
         body: JSON.stringify({
@@ -351,16 +405,105 @@ export function CustomerPortal({
         confirmPassword: '',
       });
       const linked = res.linkedOrdersCount || 0;
-      setStatusNotice(
+      const baseMsg =
         linked > 0
           ? `Account created and ${linked} existing ${linked === 1 ? 'order' : 'orders'} linked to your portal.`
-          : 'Your independent client account has been created and signed in.'
+          : 'Your independent client account has been created and signed in.';
+      setStatusNotice(
+        res.verificationEmailSent
+          ? `${baseMsg} Please check your inbox to verify your email address.`
+          : `${baseMsg} Email verification is ready once mail delivery is active — you can resend it anytime from your portal.`
       );
       onAuthChange(res.user);
     } catch (err) {
       setError(err instanceof Error ? err.message : 'Account creation failed.');
     } finally {
       setBusy(false);
+    }
+  }
+
+  async function handleForgotPasswordSubmit(e: FormEvent) {
+    e.preventDefault();
+    setBusy(true);
+    setError('');
+    setForgotNotice('');
+    try {
+      const res = await apiFetch<{ ok: boolean; message: string }>(
+        '/api/auth/forgot-password',
+        {
+          method: 'POST',
+          body: JSON.stringify({ email: forgotEmail.trim() }),
+        }
+      );
+      setForgotNotice(
+        res.message ||
+          'If an account exists for that email address, a password reset link has been sent.'
+      );
+    } catch (err) {
+      setError(err instanceof Error ? err.message : 'Unable to request password reset.');
+    } finally {
+      setBusy(false);
+    }
+  }
+
+  async function handleResetByTokenSubmit(e: FormEvent) {
+    e.preventDefault();
+    if (!initialEmailAction || initialEmailAction.type !== 'reset-password') return;
+    setError('');
+    setResetByTokenDone('');
+    if (resetByTokenForm.newPassword.length < 6) {
+      setError('New password must be at least 6 characters.');
+      return;
+    }
+    if (resetByTokenForm.newPassword !== resetByTokenForm.confirmPassword) {
+      setError('Passwords do not match.');
+      return;
+    }
+    setBusy(true);
+    try {
+      const res = await apiFetch<{ ok: boolean; message: string }>(
+        '/api/auth/reset-password',
+        {
+          method: 'POST',
+          body: JSON.stringify({
+            token: initialEmailAction.token,
+            newPassword: resetByTokenForm.newPassword,
+          }),
+        }
+      );
+      setResetByTokenForm({ newPassword: '', confirmPassword: '' });
+      setResetByTokenDone(
+        res.message || 'Your password has been reset. You can now sign in with your new password.'
+      );
+    } catch (err) {
+      setError(err instanceof Error ? err.message : 'Could not reset password.');
+    } finally {
+      setBusy(false);
+    }
+  }
+
+  async function handleResendVerification() {
+    setResendingVerify(true);
+    setResendNotice('');
+    setError('');
+    try {
+      const res = await apiFetch<{ ok: boolean; message: string }>(
+        '/api/auth/resend-verification',
+        {
+          method: 'POST',
+          body: JSON.stringify({
+            email: currentUser?.email || customer?.email || '',
+          }),
+        }
+      );
+      setResendNotice(
+        res.message ||
+          'If an unverified account exists for that email address, a verification link has been sent.'
+      );
+    } catch (err) {
+      setError(err instanceof Error ? err.message : 'Please wait before trying again.');
+    } finally {
+      setResendingVerify(false);
     }
   }
 
@@ -479,7 +622,11 @@ export function CustomerPortal({
               {showDashboard && liveConnected ? ' · Live Sync Active' : ''}
             </p>
             <h1 className="mt-1 text-2xl sm:text-3xl font-bold text-[#f4f6fb]">
-              {requiresPasswordChange
+              {initialEmailAction?.type === 'verify-email'
+                ? 'Verify your email'
+                : initialEmailAction?.type === 'reset-password'
+                ? 'Reset your password'
+                : requiresPasswordChange
                 ? 'Set your new password'
                 : showDashboard
                 ? customer
@@ -518,7 +665,149 @@ export function CustomerPortal({
           </div>
         </div>
 
-        {requiresPasswordChange ? (
+        {initialEmailAction?.type === 'verify-email' ? (
+          <div className="mt-10 mx-auto max-w-md rounded-2xl border border-[rgba(148,163,184,0.18)] bg-[#0e121c] p-6 sm:p-8 text-center space-y-4">
+            <span
+              className={`mx-auto flex h-11 w-11 items-center justify-center rounded-xl ${
+                verifyState.status === 'verified'
+                  ? 'bg-[#34d399]/15 text-[#34d399]'
+                  : verifyState.status === 'error'
+                  ? 'bg-[#ef4444]/15 text-[#f87171]'
+                  : 'bg-[#7c3aed]/20 text-[#c4b5fd]'
+              }`}
+            >
+              {verifyState.status === 'verified' ? (
+                <CheckCircle2 className="w-5 h-5" />
+              ) : (
+                <Mail className="w-5 h-5" />
+              )}
+            </span>
+            <h2 className="text-lg font-semibold text-[#f4f6fb]">
+              {verifyState.status === 'verified'
+                ? 'Email Verified'
+                : verifyState.status === 'error'
+                ? 'Verification Link Invalid'
+                : 'Verifying Your Email'}
+            </h2>
+            <p className="text-xs leading-relaxed text-[#98a2b8]">
+              {verifyState.message || 'Checking your verification token…'}
+            </p>
+            <button
+              type="button"
+              onClick={() => {
+                onClearEmailAction?.();
+                setAuthTab('login');
+                setError('');
+              }}
+              className="brand-accent-gradient inline-flex items-center justify-center rounded-lg px-5 py-2.5 text-xs font-semibold text-white cursor-pointer"
+            >
+              {currentUser?.role === 'customer' ? 'Open Client Portal' : 'Continue to Sign In'}
+            </button>
+          </div>
+        ) : initialEmailAction?.type === 'reset-password' ? (
+          <div className="mt-10 mx-auto max-w-md rounded-2xl border border-[#7c3aed]/35 bg-[#0e121c] p-6 sm:p-8 space-y-4">
+            <div className="flex items-center gap-2.5">
+              <span className="flex h-9 w-9 items-center justify-center rounded-lg bg-[#7c3aed]/20 text-[#c4b5fd]">
+                <KeyRound className="w-4 h-4" />
+              </span>
+              <div>
+                <h2 className="text-base font-semibold text-[#f4f6fb]">Reset Your Password</h2>
+                <p className="text-xs text-[#98a2b8]">Single-use password reset link</p>
+              </div>
+            </div>
+            {resetByTokenDone ? (
+              <div className="space-y-4">
+                <div className="rounded-lg border border-[#34d399]/35 bg-[#0b201a]/55 px-3.5 py-3 text-xs text-[#a7f3d0]">
+                  {resetByTokenDone}
+                </div>
+                <button
+                  type="button"
+                  onClick={() => {
+                    setResetByTokenDone('');
+                    onClearEmailAction?.();
+                    setAuthTab('login');
+                    setError('');
+                  }}
+                  className="brand-accent-gradient w-full rounded-lg px-4 py-2.5 text-sm font-semibold text-white cursor-pointer"
+                >
+                  Sign In with New Password
+                </button>
+              </div>
+            ) : (
+              <form onSubmit={handleResetByTokenSubmit} className="space-y-4">
+                <p className="text-xs text-[#98a2b8]">
+                  Choose a new password for your PRGZ SOLVEY account. All existing sessions will be
+                  signed out once saved.
+                </p>
+                <div>
+                  <label
+                    htmlFor="rst-new-pw"
+                    className="block text-xs font-medium text-[#98a2b8] mb-1.5"
+                  >
+                    New Password
+                  </label>
+                  <input
+                    id="rst-new-pw"
+                    type="password"
+                    autoComplete="new-password"
+                    required
+                    minLength={6}
+                    value={resetByTokenForm.newPassword}
+                    onChange={(e) =>
+                      setResetByTokenForm((prev) => ({ ...prev, newPassword: e.target.value }))
+                    }
+                    placeholder="Minimum 6 characters"
+                    className="w-full rounded-lg border border-[rgba(148,163,184,0.2)] bg-[#070910] px-3.5 py-2.5 text-sm text-[#f4f6fb] focus:border-[#7c3aed] focus:outline-none"
+                  />
+                </div>
+                <div>
+                  <label
+                    htmlFor="rst-confirm-pw"
+                    className="block text-xs font-medium text-[#98a2b8] mb-1.5"
+                  >
+                    Confirm New Password
+                  </label>
+                  <input
+                    id="rst-confirm-pw"
+                    type="password"
+                    autoComplete="new-password"
+                    required
+                    minLength={6}
+                    value={resetByTokenForm.confirmPassword}
+                    onChange={(e) =>
+                      setResetByTokenForm((prev) => ({ ...prev, confirmPassword: e.target.value }))
+                    }
+                    placeholder="Re-enter new password"
+                    className="w-full rounded-lg border border-[rgba(148,163,184,0.2)] bg-[#070910] px-3.5 py-2.5 text-sm text-[#f4f6fb] focus:border-[#7c3aed] focus:outline-none"
+                  />
+                </div>
+                {error && (
+                  <p className="text-xs text-[#f87171]" role="alert">
+                    {error}
+                  </p>
+                )}
+                <button
+                  type="submit"
+                  disabled={busy}
+                  className="brand-accent-gradient w-full rounded-lg px-4 py-2.5 text-sm font-semibold text-white cursor-pointer disabled:opacity-60"
+                >
+                  {busy ? 'Saving Password…' : 'Set New Password'}
+                </button>
+                <button
+                  type="button"
+                  onClick={() => {
+                    onClearEmailAction?.();
+                    setAuthTab('login');
+                    setError('');
+                  }}
+                  className="w-full rounded-lg border border-[rgba(148,163,184,0.2)] py-2 text-xs text-[#98a2b8] hover:text-white cursor-pointer"
+                >
+                  Back to Sign In
+                </button>
+              </form>
+            )}
+          </div>
+        ) : requiresPasswordChange ? (
           <div className="mt-10 mx-auto max-w-md rounded-2xl border border-[#fbbf24]/35 bg-[#0e121c] p-6 sm:p-8">
             <div className="flex items-center gap-2.5 mb-3">
               <span className="flex h-9 w-9 items-center justify-center rounded-lg bg-[#fbbf24]/15 text-[#fde68a]">
@@ -721,17 +1010,87 @@ export function CustomerPortal({
                   >
                     {busy ? 'Signing in…' : 'Sign In to My Account'}
                   </button>
-                  <p className="pt-1 text-center text-xs text-[#98a2b8]">
-                    New to PRGZ SOLVEY?{' '}
+                  <div className="flex items-center justify-between pt-1 text-xs text-[#98a2b8]">
                     <button
                       type="button"
                       onClick={() => {
-                        setAuthTab('register');
+                        setAuthTab('forgot');
+                        setForgotNotice('');
+                        setError('');
+                      }}
+                      className="text-[#93c5fd] hover:text-white cursor-pointer"
+                    >
+                      Forgot password?
+                    </button>
+                    <span>
+                      New here?{' '}
+                      <button
+                        type="button"
+                        onClick={() => {
+                          setAuthTab('register');
+                          setError('');
+                        }}
+                        className="font-medium text-[#c4b5fd] hover:text-white cursor-pointer"
+                      >
+                        Create account
+                      </button>
+                    </span>
+                  </div>
+                </form>
+              )}
+
+              {authTab === 'forgot' && (
+                <form onSubmit={handleForgotPasswordSubmit} className="space-y-4">
+                  <p className="text-sm text-[#98a2b8]">
+                    Enter your email address and we will send a single-use password reset link if an
+                    account exists for it. We never send passwords by email.
+                  </p>
+                  <div>
+                    <label htmlFor="fg-email" className="block text-xs font-medium text-[#98a2b8] mb-1.5">
+                      Account Email
+                    </label>
+                    <input
+                      id="fg-email"
+                      type="email"
+                      autoComplete="email"
+                      required
+                      value={forgotEmail}
+                      onChange={(e) => setForgotEmail(e.target.value)}
+                      placeholder="you@example.com"
+                      className="w-full rounded-lg border border-[rgba(148,163,184,0.2)] bg-[#070910] px-3.5 py-2.5 text-sm text-[#f4f6fb] focus:border-[#7c3aed] focus:outline-none"
+                    />
+                  </div>
+                  {forgotNotice && (
+                    <div
+                      role="status"
+                      className="rounded-lg border border-[#34d399]/35 bg-[#0b201a]/55 px-3.5 py-2.5 text-xs text-[#a7f3d0]"
+                    >
+                      {forgotNotice}
+                    </div>
+                  )}
+                  {error && (
+                    <p className="text-xs text-[#f87171]" role="alert">
+                      {error}
+                    </p>
+                  )}
+                  <button
+                    type="submit"
+                    disabled={busy}
+                    className="brand-accent-gradient w-full rounded-lg px-4 py-2.5 text-sm font-semibold text-white cursor-pointer disabled:opacity-60"
+                  >
+                    {busy ? 'Sending Reset Link…' : 'Send Reset Link'}
+                  </button>
+                  <p className="pt-1 text-center text-xs text-[#98a2b8]">
+                    Remembered your password?{' '}
+                    <button
+                      type="button"
+                      onClick={() => {
+                        setAuthTab('login');
                         setError('');
                       }}
                       className="font-medium text-[#c4b5fd] hover:text-white cursor-pointer"
                     >
-                      Create your account
+                      Back to sign in
                     </button>
                   </p>
                 </form>
@@ -968,6 +1327,28 @@ export function CustomerPortal({
             {statusNotice && (
               <div className="rounded-lg border border-[#34d399]/35 bg-[#0c211c]/50 px-4 py-3 text-sm text-[#6ee7b7]">
                 {statusNotice}
+              </div>
+            )}
+            {currentUser?.role === 'customer' && !currentUser.emailVerified && !lookupMode && (
+              <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3 rounded-lg border border-[#fbbf24]/30 bg-[#2a210d]/40 px-4 py-3 text-xs text-[#fde68a]">
+                <div className="flex items-start gap-2">
+                  <Mail className="w-4 h-4 shrink-0 mt-0.5" />
+                  <div>
+                    <p className="font-semibold">Please verify your email address</p>
+                    <p className="mt-0.5 text-[#fde68a]/85">
+                      {resendNotice ||
+                        `We sent a single-use verification link to ${currentUser.email}.`}
+                    </p>
+                  </div>
+                </div>
+                <button
+                  type="button"
+                  disabled={resendingVerify}
+                  onClick={handleResendVerification}
+                  className="shrink-0 rounded-md border border-[#fbbf24]/45 px-3 py-1.5 text-[11px] font-medium text-[#fde68a] hover:bg-[#3a2e12] cursor-pointer disabled:opacity-60 whitespace-nowrap"
+                >
+                  {resendingVerify ? 'Sending…' : 'Resend Verification'}
+                </button>
               </div>
             )}
             {error && (

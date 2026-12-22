@@ -59,8 +59,8 @@ export function ResetPasswordConfirmModal({
         </p>
 
         <div className="rounded-lg border border-[#2563eb]/35 bg-[#0d1930]/50 px-3.5 py-2.5 text-[11px] text-[#bfdbfe]">
-          The temporary password will be displayed only once so you can share it privately with the
-          customer.
+          Fallback option: use this if email password reset is unavailable. The temporary password
+          will be displayed only once so you can share it privately with the customer.
         </div>
 
         {error && (

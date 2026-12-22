@@ -55,6 +55,8 @@ export interface CustomerRecord {
   totalSpent: number;
   hasAccount: boolean;
   mustChangePassword?: boolean;
+  emailVerified?: boolean;
+  emailVerifiedAt?: string;
   createdAt: string;
   lastActiveAt: string;
 }
@@ -182,6 +184,18 @@ export interface AuthUser {
   phone?: string;
   company?: string;
   mustChangePassword?: boolean;
+  emailVerified?: boolean;
+}
+
+export interface EmailProviderStatus {
+  configured: boolean;
+  apiKeySet: boolean;
+  emailFrom: string;
+  emailFromConfigured: boolean;
+  emailFromValid: boolean;
+  usingDefaultFrom: boolean;
+  mockMode: boolean;
+  setupInstructions: string[];
 }
 
 export interface RealtimeEventPayload {

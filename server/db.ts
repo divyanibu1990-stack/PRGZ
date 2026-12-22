@@ -17,6 +17,19 @@ export interface StoredCustomer extends CustomerRecord {
   tokenVersion?: number;
 }
 
+export type EmailTokenPurpose = 'verify_email' | 'password_reset';
+
+export interface EmailActionToken {
+  id: string;
+  purpose: EmailTokenPurpose;
+  customerId: string;
+  email: string;
+  tokenHash: string;
+  expiresAt: string;
+  usedAt?: string;
+  createdAt: string;
+}
+
 export interface DatabaseSchema {
   adminCredentialHash: string | null;
   adminEmail: string;
@@ -28,6 +41,7 @@ export interface DatabaseSchema {
   templates: AutomationTemplate[];
   automationLogs: AutomationLog[];
   inquiries: InquiryRecord[];
+  emailTokens?: EmailActionToken[];
   orderSeq: number;
   receiptSeq: number;
 }
@@ -936,6 +950,8 @@ export function toPublicCustomer(c: StoredCustomer): CustomerRecord {
     ...rest,
     hasAccount,
     mustChangePassword: Boolean(hasAccount && c.mustChangePassword),
+    emailVerified: Boolean(c.emailVerified),
+    emailVerifiedAt: c.emailVerified ? c.emailVerifiedAt : undefined,
   };
 }
 

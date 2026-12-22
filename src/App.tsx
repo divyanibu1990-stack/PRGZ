@@ -13,13 +13,36 @@ import { CheckoutModal } from './components/CheckoutModal';
 import { CustomerPortal } from './components/CustomerPortal';
 import { AdminDashboard } from './components/AdminDashboard';
 
+interface EmailActionLink {
+  type: 'verify-email' | 'reset-password';
+  token: string;
+}
+
+function resolveEmailActionFromLocation(): EmailActionLink | null {
+  const path = window.location.pathname.toLowerCase().replace(/\/+$/, '') || '/';
+  const params = new URLSearchParams(window.location.search);
+  const token = params.get('token')?.trim() || '';
+  if ((path === '/verify-email' || params.get('mode') === 'verify-email') && token) {
+    return { type: 'verify-email', token };
+  }
+  if ((path === '/reset-password' || params.get('mode') === 'reset-password') && token) {
+    return { type: 'reset-password', token };
+  }
+  return null;
+}
+
 function resolveRouteFromLocation(): ActiveRoute {
   const path = window.location.pathname.toLowerCase().replace(/\/+$/, '') || '/';
   const hash = window.location.hash.replace('#', '').replace(/^\/+/, '').replace(/\/+$/, '').toLowerCase();
   if (path === '/owner' || path === '/admin' || hash === 'owner' || hash === 'admin') {
     return 'owner';
   }
-  if (path === '/portal' || hash === 'portal') {
+  if (
+    path === '/portal' ||
+    path === '/verify-email' ||
+    path === '/reset-password' ||
+    hash === 'portal'
+  ) {
     return 'portal';
   }
   return 'home';
@@ -27,6 +50,9 @@ function resolveRouteFromLocation(): ActiveRoute {
 
 export default function App() {
   const [route, setRoute] = useState<ActiveRoute>(() => resolveRouteFromLocation());
+  const [emailAction, setEmailAction] = useState<EmailActionLink | null>(() =>
+    resolveEmailActionFromLocation()
+  );
   const [services, setServices] = useState<ServicePackage[]>([]);
   const [addOns, setAddOns] = useState<AddOnItem[]>([]);
   const [loadingServices, setLoadingServices] = useState(true);
@@ -67,7 +93,10 @@ export default function App() {
 
   useEffect(() => {
     loadCatalog();
-    const syncLocation = () => setRoute(resolveRouteFromLocation());
+    const syncLocation = () => {
+      setRoute(resolveRouteFromLocation());
+      setEmailAction(resolveEmailActionFromLocation());
+    };
     window.addEventListener('popstate', syncLocation);
     window.addEventListener('hashchange', syncLocation);
     return () => {
@@ -139,6 +168,11 @@ export default function App() {
         <CustomerPortal
           currentUser={currentUser}
           initialLookup={portalLookup}
+          initialEmailAction={emailAction}
+          onClearEmailAction={() => {
+            setEmailAction(null);
+            window.history.replaceState(null, '', '/portal');
+          }}
           onAuthChange={(user) => setCurrentUser(user)}
           onStartProject={() => openCheckout()}
           onOpenOwner={() => navigate('owner')}
