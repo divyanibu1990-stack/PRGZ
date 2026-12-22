@@ -65,6 +65,7 @@ export function CustomerPortal({
     email: '',
     phone: '',
     company: '',
+    existingOrderNumber: '',
     password: '',
     confirmPassword: '',
   });
@@ -241,20 +242,22 @@ export function CustomerPortal({
     }
     setBusy(true);
     try {
-      const res = await apiFetch<{ token: string; user: AuthUser }>(
-        '/api/auth/register',
-        {
-          method: 'POST',
-          body: JSON.stringify({
-            name: regForm.name.trim(),
-            username: usernameCheck.username,
-            email: regForm.email.trim(),
-            phone: regForm.phone.trim(),
-            company: regForm.company.trim(),
-            password: regForm.password,
-          }),
-        }
-      );
+      const res = await apiFetch<{
+        token: string;
+        user: AuthUser;
+        linkedOrdersCount?: number;
+      }>('/api/auth/register', {
+        method: 'POST',
+        body: JSON.stringify({
+          name: regForm.name.trim(),
+          username: usernameCheck.username,
+          email: regForm.email.trim(),
+          phone: regForm.phone.trim(),
+          company: regForm.company.trim(),
+          existingOrderNumber: regForm.existingOrderNumber.trim(),
+          password: regForm.password,
+        }),
+      });
       setAuthToken(res.token);
       setRegForm({
         name: '',
@@ -262,10 +265,16 @@ export function CustomerPortal({
         email: '',
         phone: '',
         company: '',
+        existingOrderNumber: '',
         password: '',
         confirmPassword: '',
       });
-      setStatusNotice('Your independent client account has been created and signed in.');
+      const linked = res.linkedOrdersCount || 0;
+      setStatusNotice(
+        linked > 0
+          ? `Account created and ${linked} existing ${linked === 1 ? 'order' : 'orders'} linked to your portal.`
+          : 'Your independent client account has been created and signed in.'
+      );
       onAuthChange(res.user);
     } catch (err) {
       setError(err instanceof Error ? err.message : 'Account creation failed.');
@@ -617,20 +626,38 @@ export function CustomerPortal({
                       />
                     </div>
                   </div>
-                  <div>
-                    <label htmlFor="rg-company" className="block text-xs font-medium text-[#98a2b8] mb-1">
-                      Company (optional)
-                    </label>
-                    <input
-                      id="rg-company"
-                      type="text"
-                      autoComplete="organization"
-                      value={regForm.company}
-                      onChange={(e) => setRegForm({ ...regForm, company: e.target.value })}
-                      placeholder="Your company or brand"
-                      className="w-full rounded-lg border border-[rgba(148,163,184,0.2)] bg-[#070910] px-3 py-2 text-sm text-[#f4f6fb] focus:border-[#7c3aed] focus:outline-none"
-                    />
+                  <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+                    <div>
+                      <label htmlFor="rg-company" className="block text-xs font-medium text-[#98a2b8] mb-1">
+                        Company (optional)
+                      </label>
+                      <input
+                        id="rg-company"
+                        type="text"
+                        autoComplete="organization"
+                        value={regForm.company}
+                        onChange={(e) => setRegForm({ ...regForm, company: e.target.value })}
+                        placeholder="Your company or brand"
+                        className="w-full rounded-lg border border-[rgba(148,163,184,0.2)] bg-[#070910] px-3 py-2 text-sm text-[#f4f6fb] focus:border-[#7c3aed] focus:outline-none"
+                      />
+                    </div>
+                    <div>
+                      <label htmlFor="rg-order-num" className="block text-xs font-medium text-[#98a2b8] mb-1">
+                        Existing Order Number (optional)
+                      </label>
+                      <input
+                        id="rg-order-num"
+                        type="text"
+                        value={regForm.existingOrderNumber}
+                        onChange={(e) => setRegForm({ ...regForm, existingOrderNumber: e.target.value })}
+                        placeholder="e.g. PS-1001"
+                        className="w-full rounded-lg border border-[rgba(148,163,184,0.2)] bg-[#070910] px-3 py-2 text-sm font-mono text-[#f4f6fb] focus:border-[#7c3aed] focus:outline-none"
+                      />
+                    </div>
                   </div>
+                  <p className="text-[11px] text-[#98a2b8] -mt-2">
+                    Already placed an order as a guest? Enter that order number along with the exact same email address to link all your past orders to this account.
+                  </p>
                   <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
                     <div>
                       <label htmlFor="rg-pass" className="block text-xs font-medium text-[#98a2b8] mb-1">

@@ -211,6 +211,136 @@ export function validateUsername(
   return { ok: true, username };
 }
 
+export function normalizeOrderNumber(raw: string): string {
+  return raw.trim().toUpperCase();
+}
+
+export interface ClaimableCustomerSummary {
+  id: string;
+  email: string;
+  hasAccount: boolean;
+}
+
+export interface ClaimableOrderSummary {
+  id: string;
+  orderNumber: string;
+  customerId: string;
+  customerEmail: string;
+}
+
+export type GuestClaimDecision =
+  | { kind: 'new_account' }
+  | {
+      kind: 'claim_guest';
+      primaryCustomerId: string | null;
+      orderIdsToLink: string[];
+    }
+  | {
+      kind: 'reject';
+      status: 400 | 403 | 409;
+      error: string;
+    };
+
+/**
+ * Pure verifier deciding whether /api/auth/register creates a fresh account,
+ * atomically claims an existing unclaimed guest customer & all matching
+ * unclaimed orders for the normalized email, or rejects the request without
+ * leaking order details.
+ */
+export function evaluateGuestOrderClaim(params: {
+  email: string;
+  existingOrderNumber?: string;
+  customers: ClaimableCustomerSummary[];
+  orders: ClaimableOrderSummary[];
+}): GuestClaimDecision {
+  const emailNorm = params.email.trim().toLowerCase();
+  const orderNumNorm = params.existingOrderNumber
+    ? normalizeOrderNumber(params.existingOrderNumber)
+    : '';
+
+  const customerMap = new Map<string, ClaimableCustomerSummary>();
+  for (const c of params.customers) {
+    customerMap.set(c.id, c);
+  }
+
+  const emailCustomers = params.customers.filter(
+    (c) => c.email.trim().toLowerCase() === emailNorm
+  );
+  const alreadyHasAccount = emailCustomers.some((c) => c.hasAccount);
+  if (alreadyHasAccount) {
+    return {
+      kind: 'reject',
+      status: 409,
+      error: 'An account with this email already exists. Please sign in.',
+    };
+  }
+
+  const ordersForEmail = params.orders.filter(
+    (o) => o.customerEmail.trim().toLowerCase() === emailNorm
+  );
+  const emailOwnedByRegisteredAccount = ordersForEmail.some((o) =>
+    Boolean(customerMap.get(o.customerId)?.hasAccount)
+  );
+  if (emailOwnedByRegisteredAccount) {
+    return {
+      kind: 'reject',
+      status: 409,
+      error: 'Orders for this email are already linked to a registered account. Please sign in.',
+    };
+  }
+
+  // Case A: No Existing Order Number supplied
+  if (!orderNumNorm) {
+    if (emailCustomers.length > 0 || ordersForEmail.length > 0) {
+      return {
+        kind: 'reject',
+        status: 409,
+        error:
+          'This email already has existing order records. Enter your Existing Order Number to verify and link them to your new account.',
+      };
+    }
+    return { kind: 'new_account' };
+  }
+
+  // Case B: Existing Order Number supplied — verify exact order number + exact email match
+  const matchedOrder = ordersForEmail.find(
+    (o) => normalizeOrderNumber(o.orderNumber) === orderNumNorm
+  );
+  if (!matchedOrder) {
+    return {
+      kind: 'reject',
+      status: 403,
+      error:
+        'Unable to verify that order number and email combination. Check both details or leave Existing Order Number blank to register a new account.',
+    };
+  }
+
+  const matchedOwner = customerMap.get(matchedOrder.customerId);
+  if (matchedOwner?.hasAccount) {
+    return {
+      kind: 'reject',
+      status: 409,
+      error: 'This order is already linked to a registered client account. Please sign in.',
+    };
+  }
+
+  // Link all unclaimed orders sharing this exact normalized email
+  const unclaimedOrderIds = ordersForEmail
+    .filter((o) => !customerMap.get(o.customerId)?.hasAccount)
+    .map((o) => o.id);
+
+  const primaryCustomerId =
+    (matchedOwner && !matchedOwner.hasAccount ? matchedOwner.id : null) ||
+    emailCustomers.find((c) => !c.hasAccount)?.id ||
+    null;
+
+  return {
+    kind: 'claim_guest',
+    primaryCustomerId,
+    orderIdsToLink: unclaimedOrderIds,
+  };
+}
+
 export function sanitizeCsvCell(value: unknown): string {
   const str = String(value ?? '');
   const trimmed = str.replace(/\r?\n/g, ' ');

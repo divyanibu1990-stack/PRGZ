@@ -17,6 +17,7 @@ import type {
 import {
   AGENCY_ADD_ONS,
   canCustomerPayOrder,
+  evaluateGuestOrderClaim,
   formatCurrency,
   getAutomationEventsForStatusChange,
   isValidHttpUrl,
@@ -59,6 +60,7 @@ const registerSchema = z.object({
   company: z.string().trim().max(100).optional().default(''),
   country: z.string().trim().max(80).optional().default(''),
   password: z.string().min(6, 'Password must be at least 6 characters.').max(120),
+  existingOrderNumber: z.string().trim().max(40).optional().or(z.literal('')),
 });
 
 const loginSchema = z
@@ -759,7 +761,7 @@ async function startServer() {
       return;
     }
     const db = loadDb();
-    const emailNorm = parsed.data.email.toLowerCase();
+    const emailNorm = parsed.data.email.trim().toLowerCase();
     const existingByUsername = db.customers.find(
       (c) => c.username && c.username.toLowerCase() === usernameCheck.username
     );
@@ -769,34 +771,111 @@ async function startServer() {
       });
       return;
     }
-    const existingByEmail = db.customers.find((c) => c.email.toLowerCase() === emailNorm);
-    if (existingByEmail) {
-      res.status(409).json({
-        error: existingByEmail.passwordHash
-          ? 'An account with this email already exists. Please sign in.'
-          : 'This email is already associated with an existing guest order record. Please use a different email to create a new account or track your guest order.',
-      });
+
+    const claimDecision = evaluateGuestOrderClaim({
+      email: emailNorm,
+      existingOrderNumber: parsed.data.existingOrderNumber || '',
+      customers: db.customers.map((c) => ({
+        id: c.id,
+        email: c.email,
+        hasAccount: Boolean(c.passwordHash),
+      })),
+      orders: db.orders.map((o) => ({
+        id: o.id,
+        orderNumber: o.orderNumber,
+        customerId: o.customerId,
+        customerEmail: o.customerEmail,
+      })),
+    });
+
+    if (claimDecision.kind === 'reject') {
+      res.status(claimDecision.status).json({ error: claimDecision.error });
       return;
     }
+
     const passwordHash = hashPassword(parsed.data.password);
     const now = new Date().toISOString();
-    const customer = {
-      id: makeId('cust'),
-      username: usernameCheck.username,
-      name: parsed.data.name,
-      email: emailNorm,
-      phone: parsed.data.phone,
-      company: parsed.data.company || '',
-      country: parsed.data.country || 'India',
-      notes: '',
-      totalOrders: 0,
-      totalSpent: 0,
-      hasAccount: true,
-      passwordHash,
-      createdAt: now,
-      lastActiveAt: now,
-    };
-    db.customers.unshift(customer);
+    let customer =
+      claimDecision.kind === 'claim_guest' && claimDecision.primaryCustomerId
+        ? db.customers.find((c) => c.id === claimDecision.primaryCustomerId && !c.passwordHash)
+        : undefined;
+    let linkedOrdersCount = 0;
+
+    if (customer) {
+      customer.username = usernameCheck.username;
+      customer.name = parsed.data.name;
+      customer.email = emailNorm;
+      customer.phone = parsed.data.phone;
+      if (parsed.data.company) customer.company = parsed.data.company;
+      if (parsed.data.country) customer.country = parsed.data.country;
+      customer.passwordHash = passwordHash;
+      customer.hasAccount = true;
+      customer.lastActiveAt = now;
+    } else {
+      customer = {
+        id: makeId('cust'),
+        username: usernameCheck.username,
+        name: parsed.data.name,
+        email: emailNorm,
+        phone: parsed.data.phone,
+        company: parsed.data.company || '',
+        country: parsed.data.country || 'India',
+        notes: '',
+        totalOrders: 0,
+        totalSpent: 0,
+        hasAccount: true,
+        passwordHash,
+        createdAt: now,
+        lastActiveAt: now,
+      };
+      db.customers.unshift(customer);
+    }
+
+    if (claimDecision.kind === 'claim_guest' && claimDecision.orderIdsToLink.length > 0) {
+      const orderIdSet = new Set(claimDecision.orderIdsToLink);
+      for (const order of db.orders) {
+        if (orderIdSet.has(order.id)) {
+          order.customerId = customer.id;
+          order.customerEmail = emailNorm;
+          linkedOrdersCount += 1;
+        }
+      }
+      for (const payment of db.payments) {
+        if (orderIdSet.has(payment.orderId)) {
+          payment.customerId = customer.id;
+          payment.customerEmail = emailNorm;
+        }
+      }
+      for (const log of db.automationLogs) {
+        if (orderIdSet.has(log.orderId)) {
+          log.customerId = customer.id;
+        }
+      }
+      // Cleanly consolidate any extra unclaimed duplicate guest rows for this exact email
+      const extraGuestRows = db.customers.filter(
+        (c) =>
+          c.id !== customer!.id &&
+          !c.passwordHash &&
+          c.email.trim().toLowerCase() === emailNorm
+      );
+      for (const extra of extraGuestRows) {
+        const extraStillReferenced =
+          db.orders.some((o) => o.customerId === extra.id) ||
+          db.payments.some((p) => p.customerId === extra.id) ||
+          db.automationLogs.some((l) => l.customerId === extra.id);
+        if (!extraStillReferenced) {
+          if (extra.notes?.trim()) {
+            customer.notes = customer.notes?.trim()
+              ? `${customer.notes.trim()}\n${extra.notes.trim()}`
+              : extra.notes.trim();
+          }
+          const idx = db.customers.findIndex((c) => c.id === extra.id);
+          if (idx !== -1) db.customers.splice(idx, 1);
+        }
+      }
+      recalculateCustomerStats(db, customer.id);
+    }
+
     saveDb(db);
 
     const token = signToken({
@@ -808,6 +887,7 @@ async function startServer() {
     });
     res.status(201).json({
       token,
+      linkedOrdersCount,
       user: {
         role: 'customer',
         id: customer.id,

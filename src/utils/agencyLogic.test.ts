@@ -5,9 +5,11 @@ import {
   buildWhatsAppLink,
   calculateOrderTotals,
   canCustomerPayOrder,
+  evaluateGuestOrderClaim,
   formatCurrency,
   getAutomationEventsForStatusChange,
   isValidHttpUrl,
+  normalizeOrderNumber,
   normalizePhoneForWhatsApp,
   normalizeUsername,
   renderTemplateMessage,
@@ -139,4 +141,85 @@ test('validateUsername enforces lowercase unique format and blocks reserved name
   assert.equal(validateUsername('owner').ok, false);
   assert.equal(validateUsername('prgzsolvey').ok, false);
 });
+
+test('evaluateGuestOrderClaim verifies exact order+email, links all unclaimed orders, and prevents duplicate claims', () => {
+  assert.equal(normalizeOrderNumber('  ps-1041 '), 'PS-1041');
+
+  const customers = [
+    { id: 'cust-101', email: 'rohan@veltraxlabs.in', hasAccount: false },
+    { id: 'cust-106', email: 'priya@auroracraft.in', hasAccount: true },
+  ];
+  const orders = [
+    { id: 'ord-1', orderNumber: 'PS-1041', customerId: 'cust-101', customerEmail: 'rohan@veltraxlabs.in' },
+    { id: 'ord-2', orderNumber: 'PS-1042', customerId: 'cust-101', customerEmail: 'ROHAN@veltraxlabs.in' },
+    { id: 'ord-3', orderNumber: 'PS-1047', customerId: 'cust-106', customerEmail: 'priya@auroracraft.in' },
+  ];
+
+  // Brand-new customer without order number registers normally
+  assert.deepEqual(
+    evaluateGuestOrderClaim({
+      email: 'newclient@example.in',
+      customers,
+      orders,
+    }),
+    { kind: 'new_account' }
+  );
+
+  // Existing guest email without order number is rejected prompting verification
+  const missingOrderNum = evaluateGuestOrderClaim({
+    email: 'rohan@veltraxlabs.in',
+    customers,
+    orders,
+  });
+  assert.equal(missingOrderNum.kind, 'reject');
+  assert.equal(missingOrderNum.status, 409);
+
+  // Valid order number + exact normalized email links ALL unclaimed orders for that email
+  assert.deepEqual(
+    evaluateGuestOrderClaim({
+      email: '  ROHAN@veltraxlabs.in ',
+      existingOrderNumber: 'ps-1041',
+      customers,
+      orders,
+    }),
+    {
+      kind: 'claim_guest',
+      primaryCustomerId: 'cust-101',
+      orderIdsToLink: ['ord-1', 'ord-2'],
+    }
+  );
+
+  // Wrong order number for email fails generically (no order data leaked)
+  const wrongOrder = evaluateGuestOrderClaim({
+    email: 'rohan@veltraxlabs.in',
+    existingOrderNumber: 'PS-9999',
+    customers,
+    orders,
+  });
+  assert.equal(wrongOrder.kind, 'reject');
+  assert.equal(wrongOrder.status, 403);
+  assert.ok(!wrongOrder.error.includes('PS-1041'));
+
+  // Using another customer's order number fails generically
+  const crossOrder = evaluateGuestOrderClaim({
+    email: 'newclient@example.in',
+    existingOrderNumber: 'PS-1041',
+    customers,
+    orders,
+  });
+  assert.equal(crossOrder.kind, 'reject');
+  assert.equal(crossOrder.status, 403);
+  assert.ok(!crossOrder.error.includes('rohan'));
+
+  // Already-claimed account/order cannot be claimed again
+  const alreadyClaimed = evaluateGuestOrderClaim({
+    email: 'priya@auroracraft.in',
+    existingOrderNumber: 'PS-1047',
+    customers,
+    orders,
+  });
+  assert.equal(alreadyClaimed.kind, 'reject');
+  assert.equal(alreadyClaimed.status, 409);
+});
+
 

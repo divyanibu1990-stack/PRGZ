@@ -31,7 +31,9 @@ export interface DatabaseSchema {
   receiptSeq: number;
 }
 
-const DATA_DIR = path.resolve(process.cwd(), 'data');
+const DATA_DIR = process.env.PRGZ_DATA_DIR
+  ? path.resolve(process.env.PRGZ_DATA_DIR)
+  : path.resolve(process.cwd(), 'data');
 const DB_FILE = path.join(DATA_DIR, 'prgz-solvey-db.json');
 
 function isoDaysAgo(days: number, hourOffset = 10): string {
