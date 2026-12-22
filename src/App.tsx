@@ -141,6 +141,7 @@ export default function App() {
           initialLookup={portalLookup}
           onAuthChange={(user) => setCurrentUser(user)}
           onStartProject={() => openCheckout()}
+          onOpenOwner={() => navigate('owner')}
         />
       )}
 

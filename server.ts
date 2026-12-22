@@ -23,12 +23,15 @@ import {
   ORDER_STATUS_LABELS,
   resolveOrderPrice,
   STATUS_PROGRESS_MAP,
+  validateUsername,
 } from './src/utils/agencyLogic';
 import {
+  extractBearerToken,
   hashPassword,
   optionalAuth,
   requireAdmin,
   requireAuth,
+  revokeToken,
   safeCompareStrings,
   signToken,
   verifyPassword,
@@ -50,17 +53,24 @@ const PORT = Number(process.env.PORT) || 3000;
 
 const registerSchema = z.object({
   name: z.string().trim().min(2).max(100),
+  username: z.string().trim().min(3).max(30),
   email: z.string().trim().email().max(150),
   phone: z.string().trim().min(7).max(30),
   company: z.string().trim().max(100).optional().default(''),
   country: z.string().trim().max(80).optional().default(''),
-  password: z.string().min(6).max(120),
+  password: z.string().min(6, 'Password must be at least 6 characters.').max(120),
 });
 
-const loginSchema = z.object({
-  email: z.string().trim().email().max(150),
-  password: z.string().min(1).max(120),
-});
+const loginSchema = z
+  .object({
+    identifier: z.string().trim().min(1).max(150).optional(),
+    email: z.string().trim().min(1).max(150).optional(),
+    username: z.string().trim().min(1).max(60).optional(),
+    password: z.string().min(1).max(120),
+  })
+  .refine((d) => Boolean(d.identifier || d.email || d.username), {
+    message: 'Enter your username or email address.',
+  });
 
 const adminPasswordSchema = z.object({
   password: z.string().min(6, 'Password must be at least 6 characters.').max(120),
@@ -80,6 +90,7 @@ const createOrderSchema = z.object({
   payNow: z.boolean().optional().default(false),
   whatsappOptIn: z.boolean().optional().default(true),
   emailOptIn: z.boolean().optional().default(true),
+  accountUsername: z.string().trim().max(30).optional().or(z.literal('')),
   accountPassword: z.string().min(6).max(120).optional().or(z.literal('')),
   customAmount: z.number().finite().min(1).max(1000000).optional(),
 });
@@ -394,45 +405,101 @@ async function startServer() {
     const settleNow = false;
 
     const emailNormalized = input.customerEmail.toLowerCase();
-    let customer = db.customers.find((c) => c.email.toLowerCase() === emailNormalized);
+    let customer =
+      req.user?.role === 'customer'
+        ? db.customers.find((c) => c.id === req.user!.sub)
+        : undefined;
     let issuedToken: string | undefined;
 
-    if (!customer) {
-      customer = {
-        id: makeId('cust'),
-        name: input.customerName,
-        email: emailNormalized,
-        phone: input.customerPhone,
-        company: input.company || '',
-        country: input.country || 'India',
-        notes: '',
-        totalOrders: 0,
-        totalSpent: 0,
-        hasAccount: Boolean(input.accountPassword),
-        passwordHash: input.accountPassword ? hashPassword(input.accountPassword) : undefined,
-        createdAt: new Date().toISOString(),
-        lastActiveAt: new Date().toISOString(),
-      };
-      db.customers.unshift(customer);
-    } else {
-      customer.name = input.customerName;
-      customer.phone = input.customerPhone;
+    if (req.user?.role === 'customer') {
+      if (!customer) {
+        res.status(401).json({ error: 'Your customer account could not be found. Please sign in again.' });
+        return;
+      }
+      customer.lastActiveAt = new Date().toISOString();
+      if (input.customerPhone) customer.phone = input.customerPhone;
       if (input.company) customer.company = input.company;
       if (input.country) customer.country = input.country;
-      customer.lastActiveAt = new Date().toISOString();
-      if (input.accountPassword && !customer.passwordHash) {
-        customer.passwordHash = hashPassword(input.accountPassword);
-        customer.hasAccount = true;
+    } else {
+      const existingByEmail = db.customers.find((c) => c.email.toLowerCase() === emailNormalized);
+      if (existingByEmail && existingByEmail.passwordHash) {
+        res.status(409).json({
+          error: 'An account with this email already exists. Please sign in to place your order.',
+        });
+        return;
       }
-    }
 
-    if (input.accountPassword && customer.passwordHash && verifyPassword(input.accountPassword, customer.passwordHash)) {
-      issuedToken = signToken({
-        sub: customer.id,
-        role: 'customer',
-        email: customer.email,
-        name: customer.name,
-      });
+      if (input.accountPassword) {
+        if (!input.accountUsername) {
+          res.status(400).json({
+            error: 'Choose a unique username to create your Client Portal account.',
+          });
+          return;
+        }
+        const usernameCheck = validateUsername(input.accountUsername);
+        if (!usernameCheck.ok) {
+          res.status(400).json({ error: usernameCheck.error });
+          return;
+        }
+        const usernameTaken = db.customers.some(
+          (c) => c.username && c.username.toLowerCase() === usernameCheck.username
+        );
+        if (usernameTaken) {
+          res.status(409).json({
+            error: 'That username is already taken. Please choose a different username.',
+          });
+          return;
+        }
+        if (existingByEmail) {
+          res.status(409).json({
+            error: 'This email is already linked to a guest order. Please register with a new email or sign in.',
+          });
+          return;
+        }
+        customer = {
+          id: makeId('cust'),
+          username: usernameCheck.username,
+          name: input.customerName,
+          email: emailNormalized,
+          phone: input.customerPhone,
+          company: input.company || '',
+          country: input.country || 'India',
+          notes: '',
+          totalOrders: 0,
+          totalSpent: 0,
+          hasAccount: true,
+          passwordHash: hashPassword(input.accountPassword),
+          createdAt: new Date().toISOString(),
+          lastActiveAt: new Date().toISOString(),
+        };
+        db.customers.unshift(customer);
+        issuedToken = signToken({
+          sub: customer.id,
+          role: 'customer',
+          email: customer.email,
+          name: customer.name,
+          username: customer.username,
+        });
+      } else if (existingByEmail) {
+        customer = existingByEmail;
+        customer.lastActiveAt = new Date().toISOString();
+      } else {
+        customer = {
+          id: makeId('cust'),
+          name: input.customerName,
+          email: emailNormalized,
+          phone: input.customerPhone,
+          company: input.company || '',
+          country: input.country || 'India',
+          notes: '',
+          totalOrders: 0,
+          totalSpent: 0,
+          hasAccount: false,
+          createdAt: new Date().toISOString(),
+          lastActiveAt: new Date().toISOString(),
+        };
+        db.customers.unshift(customer);
+      }
     }
 
     const orderNumber = `PS-${db.orderSeq}`;
@@ -524,6 +591,7 @@ async function startServer() {
             id: customer.id,
             name: customer.name,
             email: customer.email,
+            username: customer.username,
             phone: customer.phone,
             company: customer.company,
           }
@@ -544,15 +612,27 @@ async function startServer() {
       return;
     }
 
-    const isOwner = req.user?.role === 'customer' && req.user.sub === order.customerId;
     const isAdminUser = req.user?.role === 'admin';
-    const emailMatches =
-      parsed.data.email &&
-      parsed.data.email.toLowerCase() === order.customerEmail.toLowerCase();
+    const orderOwner = db.customers.find((c) => c.id === order.customerId);
+    const isAccountOrder = Boolean(orderOwner?.passwordHash);
 
-    if (!isOwner && !isAdminUser && !emailMatches) {
-      res.status(403).json({ error: 'Verify your order email or sign in to complete payment.' });
-      return;
+    if (req.user?.role === 'customer') {
+      if (req.user.sub !== order.customerId) {
+        res.status(403).json({ error: 'You can only pay for your own orders.' });
+        return;
+      }
+    } else if (!isAdminUser) {
+      if (isAccountOrder) {
+        res.status(401).json({ error: 'Sign in to your client account to complete payment for this order.' });
+        return;
+      }
+      const emailMatches =
+        parsed.data.email &&
+        parsed.data.email.toLowerCase() === order.customerEmail.toLowerCase();
+      if (!emailMatches) {
+        res.status(403).json({ error: 'Verify your order email or sign in to complete payment.' });
+        return;
+      }
     }
 
     if (order.paymentStatus === 'succeeded') {
@@ -650,8 +730,19 @@ async function startServer() {
       res.status(404).json({ error: 'No matching order found for that order number and email.' });
       return;
     }
-    const payments = db.payments.filter((p) => p.orderId === order.id);
-    const automationLogs = db.automationLogs.filter((l) => l.orderId === order.id);
+    const orderOwner = db.customers.find((c) => c.id === order.customerId);
+    if (orderOwner?.passwordHash) {
+      res.status(403).json({
+        error: 'This order belongs to a registered client account. Please sign in to view it.',
+      });
+      return;
+    }
+    const payments = db.payments.filter(
+      (p) => p.orderId === order.id && p.customerId === order.customerId
+    );
+    const automationLogs = db.automationLogs.filter(
+      (l) => l.orderId === order.id && l.customerId === order.customerId
+    );
     res.json({ order, payments, automationLogs });
   });
 
@@ -662,40 +753,50 @@ async function startServer() {
       res.status(400).json({ error: parsed.error.issues[0]?.message || 'Invalid registration data.' });
       return;
     }
+    const usernameCheck = validateUsername(parsed.data.username);
+    if (!usernameCheck.ok) {
+      res.status(400).json({ error: usernameCheck.error });
+      return;
+    }
     const db = loadDb();
     const emailNorm = parsed.data.email.toLowerCase();
-    let customer = db.customers.find((c) => c.email.toLowerCase() === emailNorm);
-    if (customer && customer.passwordHash) {
-      res.status(409).json({ error: 'An account with this email already exists. Please sign in.' });
+    const existingByUsername = db.customers.find(
+      (c) => c.username && c.username.toLowerCase() === usernameCheck.username
+    );
+    if (existingByUsername) {
+      res.status(409).json({
+        error: 'That username is already taken. Please choose a different username.',
+      });
+      return;
+    }
+    const existingByEmail = db.customers.find((c) => c.email.toLowerCase() === emailNorm);
+    if (existingByEmail) {
+      res.status(409).json({
+        error: existingByEmail.passwordHash
+          ? 'An account with this email already exists. Please sign in.'
+          : 'This email is already associated with an existing guest order record. Please use a different email to create a new account or track your guest order.',
+      });
       return;
     }
     const passwordHash = hashPassword(parsed.data.password);
-    if (customer) {
-      customer.name = parsed.data.name;
-      customer.phone = parsed.data.phone;
-      if (parsed.data.company) customer.company = parsed.data.company;
-      if (parsed.data.country) customer.country = parsed.data.country;
-      customer.passwordHash = passwordHash;
-      customer.hasAccount = true;
-      customer.lastActiveAt = new Date().toISOString();
-    } else {
-      customer = {
-        id: makeId('cust'),
-        name: parsed.data.name,
-        email: emailNorm,
-        phone: parsed.data.phone,
-        company: parsed.data.company || '',
-        country: parsed.data.country || '',
-        notes: '',
-        totalOrders: 0,
-        totalSpent: 0,
-        hasAccount: true,
-        passwordHash,
-        createdAt: new Date().toISOString(),
-        lastActiveAt: new Date().toISOString(),
-      };
-      db.customers.unshift(customer);
-    }
+    const now = new Date().toISOString();
+    const customer = {
+      id: makeId('cust'),
+      username: usernameCheck.username,
+      name: parsed.data.name,
+      email: emailNorm,
+      phone: parsed.data.phone,
+      company: parsed.data.company || '',
+      country: parsed.data.country || 'India',
+      notes: '',
+      totalOrders: 0,
+      totalSpent: 0,
+      hasAccount: true,
+      passwordHash,
+      createdAt: now,
+      lastActiveAt: now,
+    };
+    db.customers.unshift(customer);
     saveDb(db);
 
     const token = signToken({
@@ -703,6 +804,7 @@ async function startServer() {
       role: 'customer',
       email: customer.email,
       name: customer.name,
+      username: customer.username,
     });
     res.status(201).json({
       token,
@@ -711,6 +813,7 @@ async function startServer() {
         id: customer.id,
         name: customer.name,
         email: customer.email,
+        username: customer.username,
         phone: customer.phone,
         company: customer.company,
       },
@@ -720,15 +823,21 @@ async function startServer() {
   app.post('/api/auth/login', (req: Request, res: Response) => {
     const parsed = loginSchema.safeParse(req.body);
     if (!parsed.success) {
-      res.status(400).json({ error: 'Enter a valid email and password.' });
+      res.status(400).json({ error: parsed.error.issues[0]?.message || 'Enter your username or email and password.' });
       return;
     }
+    const rawIdentifier = (parsed.data.identifier || parsed.data.email || parsed.data.username || '')
+      .trim()
+      .toLowerCase();
     const db = loadDb();
     const customer = db.customers.find(
-      (c) => c.email.toLowerCase() === parsed.data.email.toLowerCase()
+      (c) =>
+        Boolean(c.passwordHash) &&
+        (c.email.toLowerCase() === rawIdentifier ||
+          (c.username ? c.username.toLowerCase() === rawIdentifier : false))
     );
     if (!customer || !customer.passwordHash || !verifyPassword(parsed.data.password, customer.passwordHash)) {
-      res.status(401).json({ error: 'Invalid email or password.' });
+      res.status(401).json({ error: 'Invalid username/email or password.' });
       return;
     }
     customer.lastActiveAt = new Date().toISOString();
@@ -739,6 +848,7 @@ async function startServer() {
       role: 'customer',
       email: customer.email,
       name: customer.name,
+      username: customer.username,
     });
     res.json({
       token,
@@ -747,10 +857,19 @@ async function startServer() {
         id: customer.id,
         name: customer.name,
         email: customer.email,
+        username: customer.username,
         phone: customer.phone,
         company: customer.company,
       },
     });
+  });
+
+  app.post('/api/auth/logout', (req: Request, res: Response) => {
+    const token = extractBearerToken(req);
+    if (token) {
+      revokeToken(token);
+    }
+    res.json({ loggedOut: true });
   });
 
   app.get('/api/auth/me', requireAuth, (req: AuthenticatedRequest, res: Response) => {
@@ -779,6 +898,7 @@ async function startServer() {
         id: customer.id,
         name: customer.name,
         email: customer.email,
+        username: customer.username,
         phone: customer.phone,
         company: customer.company,
       },
@@ -809,6 +929,10 @@ async function startServer() {
   });
 
   app.post('/api/customer/orders/:id/message', requireAuth, (req: AuthenticatedRequest, res: Response) => {
+    if (req.user?.role !== 'customer') {
+      res.status(403).json({ error: 'Customer account required.' });
+      return;
+    }
     const message = typeof req.body?.message === 'string' ? req.body.message.trim() : '';
     if (message.length < 2 || message.length > 800) {
       res.status(400).json({ error: 'Message must be between 2 and 800 characters.' });
@@ -816,7 +940,7 @@ async function startServer() {
     }
     const db = loadDb();
     const order = db.orders.find((o) => o.id === req.params.id);
-    if (!order || order.customerId !== req.user?.sub) {
+    if (!order || order.customerId !== req.user.sub) {
       res.status(404).json({ error: 'Order not found.' });
       return;
     }
@@ -832,9 +956,13 @@ async function startServer() {
   });
 
   app.post('/api/customer/orders/:id/approve', requireAuth, (req: AuthenticatedRequest, res: Response) => {
+    if (req.user?.role !== 'customer') {
+      res.status(403).json({ error: 'Customer account required.' });
+      return;
+    }
     const db = loadDb();
     const order = db.orders.find((o) => o.id === req.params.id);
-    if (!order || order.customerId !== req.user?.sub) {
+    if (!order || order.customerId !== req.user.sub) {
       res.status(404).json({ error: 'Order not found.' });
       return;
     }

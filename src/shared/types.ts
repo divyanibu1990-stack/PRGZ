@@ -44,6 +44,7 @@ export interface AddOnItem {
 
 export interface CustomerRecord {
   id: string;
+  username?: string;
   name: string;
   email: string;
   phone: string;
@@ -176,6 +177,7 @@ export interface AuthUser {
   id: string;
   name: string;
   email: string;
+  username?: string;
   phone?: string;
   company?: string;
 }

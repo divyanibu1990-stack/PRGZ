@@ -214,6 +214,7 @@ export function AdminDashboard({
     return customers.filter(
       (c) =>
         c.name.toLowerCase().includes(q) ||
+        (c.username ? c.username.toLowerCase().includes(q) : false) ||
         c.email.toLowerCase().includes(q) ||
         c.company.toLowerCase().includes(q) ||
         c.phone.toLowerCase().includes(q)
@@ -227,13 +228,15 @@ export function AdminDashboard({
 
   function handleExportCustomers() {
     const csv = buildCsvDocument(
-      ['Name', 'Email', 'Phone', 'Company', 'Country', 'Orders', 'Total Spent', 'Notes'],
+      ['Name', 'Username', 'Email', 'Phone', 'Company', 'Country', 'Account', 'Orders', 'Total Spent', 'Notes'],
       customers.map((c) => [
         c.name,
+        c.username || '',
         c.email,
         c.phone,
         c.company,
         c.country,
+        c.hasAccount ? 'Registered' : 'Guest',
         c.totalOrders,
         c.totalSpent,
         c.notes,
@@ -398,7 +401,12 @@ export function AdminDashboard({
     }
   }
 
-  function handleAdminLogout() {
+  async function handleAdminLogout() {
+    try {
+      await apiFetch('/api/auth/logout', { method: 'POST' });
+    } catch {
+      // Clear local session regardless of network outcome
+    }
     setAuthToken(null);
     onAuthChange(null);
   }
@@ -935,7 +943,7 @@ export function AdminDashboard({
                 type="text"
                 value={customerSearch}
                 onChange={(e) => setCustomerSearch(e.target.value)}
-                placeholder="Search name, email, phone, company…"
+                placeholder="Search name, @username, email, phone…"
                 aria-label="Search customers"
                 className="w-full rounded-lg border border-[rgba(148,163,184,0.2)] bg-[#0e121c] pl-9 pr-3 py-2 text-sm text-[#f4f6fb] focus:border-[#7c3aed] focus:outline-none"
               />
@@ -958,8 +966,17 @@ export function AdminDashboard({
                     {filteredCustomers.map((c) => (
                       <tr key={c.id} className="hover:bg-[#141928]">
                         <td className="px-4 py-3">
-                          <p className="font-medium text-[#f4f6fb] whitespace-nowrap">{c.name}</p>
-                          <p className="text-[#7c87a0]">{c.email}</p>
+                          <p className="font-medium text-[#f4f6fb] whitespace-nowrap">
+                            {c.name}
+                            {c.username && (
+                              <span className="ml-2 font-mono text-[11px] text-[#c4b5fd]">
+                                @{c.username}
+                              </span>
+                            )}
+                          </p>
+                          <p className="text-[#7c87a0]">
+                            {c.email} · {c.hasAccount ? 'Account' : 'Guest'}
+                          </p>
                         </td>
                         <td className="px-4 py-3 font-mono text-[#d8def0] whitespace-nowrap">
                           {c.phone}
@@ -1013,11 +1030,14 @@ export function AdminDashboard({
                       </button>
                     </div>
                     <div className="space-y-1 text-xs border-y border-[rgba(148,163,184,0.12)] py-3">
+                      {selectedCustomer.username && (
+                        <p className="font-mono text-[#c4b5fd]">@{selectedCustomer.username}</p>
+                      )}
                       <p className="text-[#d8def0]">{selectedCustomer.email}</p>
                       <p className="font-mono text-[#98a2b8]">{selectedCustomer.phone}</p>
                       <p className="text-[#7c87a0]">
                         Joined {formatDateShort(selectedCustomer.createdAt)} ·{' '}
-                        {selectedCustomer.hasAccount ? 'Portal Account Active' : 'Guest Checkout'}
+                        {selectedCustomer.hasAccount ? 'Registered Client Account' : 'Guest Checkout'}
                       </p>
                     </div>
                     <div>

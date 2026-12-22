@@ -64,6 +64,7 @@ export function CheckoutModal({
   const [customAmountInput, setCustomAmountInput] = useState('');
   const [whatsappOptIn, setWhatsappOptIn] = useState(true);
   const [emailOptIn, setEmailOptIn] = useState(true);
+  const [accountUsername, setAccountUsername] = useState('');
   const [accountPassword, setAccountPassword] = useState('');
   const [submitting, setSubmitting] = useState(false);
   const [error, setError] = useState('');
@@ -80,13 +81,23 @@ export function CheckoutModal({
     if (isOpen && initialServiceId && !result) {
       setSelectedServiceId(initialServiceId);
     }
-    if (isOpen && currentUser) {
-      setCustomerName((prev) => prev || currentUser.name);
-      setCustomerEmail((prev) => prev || currentUser.email);
-      if (currentUser.phone) setCustomerPhone((prev) => prev || currentUser.phone || '');
-      if (currentUser.company) setCompany((prev) => prev || currentUser.company || '');
+  }, [isOpen, initialServiceId, result]);
+
+  useEffect(() => {
+    if (currentUser?.role === 'customer') {
+      setCustomerName(currentUser.name || '');
+      setCustomerEmail(currentUser.email || '');
+      setCustomerPhone(currentUser.phone || '');
+      setCompany(currentUser.company || '');
+      setAccountUsername('');
+      setAccountPassword('');
+    } else if (!currentUser) {
+      setCustomerName('');
+      setCustomerEmail('');
+      setCustomerPhone('');
+      setCompany('');
     }
-  }, [isOpen, initialServiceId, currentUser, result]);
+  }, [currentUser]);
 
   if (!isOpen || !activeService) return null;
 
@@ -112,6 +123,7 @@ export function CheckoutModal({
   const resetAndClose = () => {
     setError('');
     setResult(null);
+    setAccountUsername('');
     setAccountPassword('');
     onClose();
   };
@@ -120,6 +132,10 @@ export function CheckoutModal({
     if (e) e.preventDefault();
     if (useCustom && (!Number.isFinite(parsedCustomAmount) || parsedCustomAmount < 1)) {
       setError('Enter a valid custom price amount (at least ₹1).');
+      return;
+    }
+    if (!currentUser && accountPassword && !accountUsername.trim()) {
+      setError('Enter a unique username to create your Client Portal account.');
       return;
     }
     setError('');
@@ -146,6 +162,7 @@ export function CheckoutModal({
           payNow: false,
           whatsappOptIn,
           emailOptIn,
+          accountUsername: currentUser ? '' : accountUsername.trim(),
           accountPassword: currentUser ? '' : accountPassword,
           customAmount: useCustom ? parsedCustomAmount : undefined,
         }),
@@ -362,11 +379,20 @@ export function CheckoutModal({
                       id="co-email"
                       type="email"
                       required
+                      readOnly={currentUser?.role === 'customer'}
                       value={customerEmail}
                       onChange={(e) => setCustomerEmail(e.target.value)}
-                      placeholder="aarav@studio.com"
-                      className="w-full rounded-lg border border-[rgba(148,163,184,0.2)] bg-[#070910] px-3.5 py-2.5 text-sm text-[#f4f6fb] focus:border-[#7c3aed] focus:outline-none"
+                      placeholder="you@example.com"
+                      className={`w-full rounded-lg border border-[rgba(148,163,184,0.2)] bg-[#070910] px-3.5 py-2.5 text-sm text-[#f4f6fb] focus:border-[#7c3aed] focus:outline-none ${
+                        currentUser?.role === 'customer' ? 'opacity-75 cursor-not-allowed' : ''
+                      }`}
                     />
+                    {currentUser?.role === 'customer' && (
+                      <p className="mt-1 text-[11px] text-[#c4b5fd]">
+                        Linked to your signed-in account
+                        {currentUser.username ? ` (@${currentUser.username})` : ''}.
+                      </p>
+                    )}
                   </div>
                   <div>
                     <label htmlFor="co-phone" className="block text-xs font-medium text-[#98a2b8] mb-1.5">
@@ -430,19 +456,46 @@ export function CheckoutModal({
                 </div>
 
                 {!currentUser && (
-                  <div>
-                    <label htmlFor="co-pass" className="block text-xs font-medium text-[#98a2b8] mb-1.5">
-                      Create Client Portal Password (optional)
-                    </label>
-                    <input
-                      id="co-pass"
-                      type="password"
-                      minLength={6}
-                      value={accountPassword}
-                      onChange={(e) => setAccountPassword(e.target.value)}
-                      placeholder="Min 6 characters for instant dashboard login"
-                      className="w-full rounded-lg border border-[rgba(148,163,184,0.2)] bg-[#070910] px-3.5 py-2.5 text-sm text-[#f4f6fb] focus:border-[#7c3aed] focus:outline-none"
-                    />
+                  <div className="rounded-xl border border-[rgba(148,163,184,0.14)] bg-[#0e121c] p-4 space-y-3">
+                    <div>
+                      <p className="text-xs font-semibold text-[#d8def0]">
+                        Optional: Create Your Client Portal Account
+                      </p>
+                      <p className="mt-0.5 text-[11px] text-[#98a2b8]">
+                        Leave blank to book as a guest, or pick a unique username and password to manage all your future orders in one private portal.
+                      </p>
+                    </div>
+                    <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+                      <div>
+                        <label htmlFor="co-username" className="block text-xs font-medium text-[#98a2b8] mb-1">
+                          Username
+                        </label>
+                        <input
+                          id="co-username"
+                          type="text"
+                          autoComplete="username"
+                          value={accountUsername}
+                          onChange={(e) => setAccountUsername(e.target.value)}
+                          placeholder="e.g. aarav_patel"
+                          className="w-full rounded-lg border border-[rgba(148,163,184,0.2)] bg-[#070910] px-3 py-2 text-sm text-[#f4f6fb] focus:border-[#7c3aed] focus:outline-none"
+                        />
+                      </div>
+                      <div>
+                        <label htmlFor="co-pass" className="block text-xs font-medium text-[#98a2b8] mb-1">
+                          Password
+                        </label>
+                        <input
+                          id="co-pass"
+                          type="password"
+                          autoComplete="new-password"
+                          minLength={6}
+                          value={accountPassword}
+                          onChange={(e) => setAccountPassword(e.target.value)}
+                          placeholder="Min 6 characters"
+                          className="w-full rounded-lg border border-[rgba(148,163,184,0.2)] bg-[#070910] px-3 py-2 text-sm text-[#f4f6fb] focus:border-[#7c3aed] focus:outline-none"
+                        />
+                      </div>
+                    </div>
                   </div>
                 )}
 

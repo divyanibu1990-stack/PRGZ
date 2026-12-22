@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useState, type FormEvent } from 'react';
+import { useCallback, useEffect, useRef, useState, type FormEvent } from 'react';
 import {
   CheckCircle2,
   Clock,
@@ -11,6 +11,8 @@ import {
   Printer,
   Search,
   Send,
+  ShieldCheck,
+  UserPlus,
 } from 'lucide-react';
 import type {
   AuthUser,
@@ -28,6 +30,7 @@ import {
   isValidHttpUrl,
   ORDER_STAGE_ORDER,
   ORDER_STATUS_LABELS,
+  validateUsername,
 } from '../utils/agencyLogic';
 import { apiFetch, setAuthToken } from '../utils/api';
 import { useRealtimeEvents } from '../hooks/useRealtimeEvents';
@@ -38,6 +41,7 @@ interface CustomerPortalProps {
   initialLookup?: { orderNumber: string; email: string } | null;
   onAuthChange: (user: AuthUser | null) => void;
   onStartProject: () => void;
+  onOpenOwner?: () => void;
 }
 
 export function CustomerPortal({
@@ -45,21 +49,24 @@ export function CustomerPortal({
   initialLookup,
   onAuthChange,
   onStartProject,
+  onOpenOwner,
 }: CustomerPortalProps) {
-  const [authTab, setAuthTab] = useState<'lookup' | 'login' | 'register'>('lookup');
+  const [authTab, setAuthTab] = useState<'login' | 'register' | 'lookup'>('login');
   const [lookupOrderNumber, setLookupOrderNumber] = useState(
     initialLookup?.orderNumber || ''
   );
   const [lookupEmail, setLookupEmail] = useState(initialLookup?.email || '');
 
-  const [loginEmail, setLoginEmail] = useState('');
+  const [loginIdentifier, setLoginIdentifier] = useState('');
   const [loginPassword, setLoginPassword] = useState('');
   const [regForm, setRegForm] = useState({
     name: '',
+    username: '',
     email: '',
     phone: '',
     company: '',
     password: '',
+    confirmPassword: '',
   });
 
   const [customer, setCustomer] = useState<CustomerRecord | null>(null);
@@ -74,6 +81,11 @@ export function CustomerPortal({
   const [statusNotice, setStatusNotice] = useState('');
   const [newMessage, setNewMessage] = useState('');
   const [receiptModal, setReceiptModal] = useState<PaymentRecord | null>(null);
+
+  const ordersRef = useRef<OrderRecord[]>([]);
+  useEffect(() => {
+    ordersRef.current = orders;
+  }, [orders]);
 
   const activeOrder =
     orders.find((o) => o.id === selectedOrderId) || orders[0] || null;
@@ -93,7 +105,11 @@ export function CustomerPortal({
       setPayments(data.payments);
       setLogs(data.automationLogs);
       setLookupMode(false);
-      if (data.orders[0]) setSelectedOrderId(data.orders[0].id);
+      setSelectedOrderId((prev) =>
+        prev && data.orders.some((o) => o.id === prev)
+          ? prev
+          : data.orders[0]?.id || null
+      );
     } catch (err) {
       setError(err instanceof Error ? err.message : 'Unable to load portal data.');
     } finally {
@@ -129,24 +145,28 @@ export function CustomerPortal({
   const handleRealtimeEvent = useCallback(
     (evt: RealtimeEventPayload) => {
       if (currentUser?.role === 'customer') {
-        if (
-          evt.type === 'order:approved' ||
-          evt.type === 'order:paid' ||
-          evt.type === 'order:updated' ||
-          evt.type === 'order:message' ||
-          evt.type === 'automation:sent'
-        ) {
+        const ownsEventOrder = evt.orderId
+          ? ordersRef.current.some((o) => o.id === evt.orderId)
+          : false;
+        // Only surface alerts/refreshes scoped to this customer's own orders
+        if (ownsEventOrder) {
           loadCustomerDashboard();
           if (evt.type === 'order:approved') {
-            setStatusNotice(`Live update: ${evt.summary || 'Your order has been approved — payment is now unlocked!'}`);
+            setStatusNotice(
+              `Live update: Order ${evt.orderNumber || ''} has been approved — payment is now unlocked!`
+            );
+          } else if (evt.type === 'order:paid') {
+            setStatusNotice(`Live update: Payment received for ${evt.orderNumber || 'your order'}.`);
+          } else if (evt.type === 'order:updated' && evt.orderNumber) {
+            setStatusNotice(`Live update: Order ${evt.orderNumber} status updated.`);
           }
         }
       } else if (lookupMode && activeOrder && evt.orderId === activeOrder.id) {
         runOrderLookup(activeOrder.orderNumber, activeOrder.customerEmail);
         if (evt.type === 'order:approved') {
           setStatusNotice(`Live update: Owner approved ${activeOrder.orderNumber}! Payment is now unlocked.`);
-        } else if (evt.summary) {
-          setStatusNotice(`Live update: ${evt.summary}`);
+        } else if (evt.type === 'order:updated') {
+          setStatusNotice(`Live update: Order ${activeOrder.orderNumber} status updated.`);
         }
       }
     },
@@ -162,7 +182,8 @@ export function CustomerPortal({
   useEffect(() => {
     if (currentUser?.role === 'customer') {
       loadCustomerDashboard();
-    } else if (initialLookup?.orderNumber && initialLookup?.email) {
+    } else if (initialLookup?.orderNumber && initialLookup?.email && !currentUser) {
+      setAuthTab('lookup');
       setLookupOrderNumber(initialLookup.orderNumber);
       setLookupEmail(initialLookup.email);
       runOrderLookup(initialLookup.orderNumber, initialLookup.email);
@@ -179,15 +200,20 @@ export function CustomerPortal({
     e.preventDefault();
     setBusy(true);
     setError('');
+    setStatusNotice('');
     try {
       const res = await apiFetch<{ token: string; user: AuthUser }>(
         '/api/auth/login',
         {
           method: 'POST',
-          body: JSON.stringify({ email: loginEmail, password: loginPassword }),
+          body: JSON.stringify({
+            identifier: loginIdentifier.trim(),
+            password: loginPassword,
+          }),
         }
       );
       setAuthToken(res.token);
+      setLoginPassword('');
       onAuthChange(res.user);
     } catch (err) {
       setError(err instanceof Error ? err.message : 'Sign in failed.');
@@ -198,17 +224,48 @@ export function CustomerPortal({
 
   async function handleRegister(e: FormEvent) {
     e.preventDefault();
-    setBusy(true);
     setError('');
+    setStatusNotice('');
+    const usernameCheck = validateUsername(regForm.username);
+    if (!usernameCheck.ok) {
+      setError(usernameCheck.error);
+      return;
+    }
+    if (regForm.password.length < 6) {
+      setError('Password must be at least 6 characters.');
+      return;
+    }
+    if (regForm.password !== regForm.confirmPassword) {
+      setError('Passwords do not match. Please re-enter your password.');
+      return;
+    }
+    setBusy(true);
     try {
       const res = await apiFetch<{ token: string; user: AuthUser }>(
         '/api/auth/register',
         {
           method: 'POST',
-          body: JSON.stringify(regForm),
+          body: JSON.stringify({
+            name: regForm.name.trim(),
+            username: usernameCheck.username,
+            email: regForm.email.trim(),
+            phone: regForm.phone.trim(),
+            company: regForm.company.trim(),
+            password: regForm.password,
+          }),
         }
       );
       setAuthToken(res.token);
+      setRegForm({
+        name: '',
+        username: '',
+        email: '',
+        phone: '',
+        company: '',
+        password: '',
+        confirmPassword: '',
+      });
+      setStatusNotice('Your independent client account has been created and signed in.');
       onAuthChange(res.user);
     } catch (err) {
       setError(err instanceof Error ? err.message : 'Account creation failed.');
@@ -295,14 +352,28 @@ export function CustomerPortal({
     }
   }
 
-  function handleSignOut() {
+  async function handleSignOut() {
+    if (currentUser) {
+      try {
+        await apiFetch('/api/auth/logout', { method: 'POST' });
+      } catch {
+        // Proceed with clearing client state
+      }
+    }
     setAuthToken(null);
     onAuthChange(null);
     setCustomer(null);
     setOrders([]);
     setPayments([]);
     setLogs([]);
+    setSelectedOrderId(null);
     setLookupMode(false);
+    setNewMessage('');
+    setReceiptModal(null);
+    setStatusNotice('');
+    setError('');
+    setLoginPassword('');
+    setRegForm((prev) => ({ ...prev, password: '', confirmPassword: '' }));
   }
 
   const showDashboard = currentUser?.role === 'customer' || lookupMode;
@@ -320,9 +391,18 @@ export function CustomerPortal({
               {showDashboard
                 ? customer
                   ? `Welcome back, ${customer.name}`
-                  : `Order ${activeOrder?.orderNumber || 'Tracking'}`
-                : 'Track orders, receipts & updates'}
+                  : `Guest Order ${activeOrder?.orderNumber || 'Tracking'}`
+                : 'Sign in or create your client account'}
             </h1>
+            {showDashboard && customer && (
+              <p className="mt-1 text-xs text-[#98a2b8]">
+                {customer.username && (
+                  <span className="font-mono text-[#c4b5fd]">@{customer.username}</span>
+                )}
+                {customer.username && <span className="mx-1.5">·</span>}
+                <span>{customer.email}</span>
+              </p>
+            )}
           </div>
           <div className="flex items-center gap-3">
             <button
@@ -348,15 +428,44 @@ export function CustomerPortal({
         {!showDashboard ? (
           <div className="mt-10 grid grid-cols-1 lg:grid-cols-12 gap-10">
             <div className="lg:col-span-6 rounded-2xl border border-[rgba(148,163,184,0.16)] bg-[#0e121c] p-6 sm:p-8">
+              {currentUser?.role === 'admin' && (
+                <div className="mb-5 flex items-start justify-between gap-3 rounded-xl border border-[#2563eb]/40 bg-[#0d1930]/60 px-4 py-3 text-xs text-[#bfdbfe]">
+                  <div>
+                    <p className="font-semibold text-white">Signed in as Owner</p>
+                    <p className="mt-0.5 text-[#93c5fd]">
+                      Owner access is separate from customer accounts. Return to the Owner Website or sign out to test a customer account.
+                    </p>
+                  </div>
+                  <div className="flex flex-col gap-1.5 shrink-0">
+                    {onOpenOwner && (
+                      <button
+                        type="button"
+                        onClick={onOpenOwner}
+                        className="rounded-md bg-[#2563eb] px-2.5 py-1 text-[11px] font-medium text-white cursor-pointer"
+                      >
+                        Owner Site
+                      </button>
+                    )}
+                    <button
+                      type="button"
+                      onClick={handleSignOut}
+                      className="rounded-md border border-[rgba(148,163,184,0.28)] px-2.5 py-1 text-[11px] text-[#e2e8f0] hover:bg-[#141928] cursor-pointer"
+                    >
+                      Sign Out
+                    </button>
+                  </div>
+                </div>
+              )}
+
               <div
                 role="tablist"
                 aria-label="Client access mode"
                 className="mb-6 grid grid-cols-3 gap-1 rounded-lg border border-[rgba(148,163,184,0.14)] bg-[#080b12] p-1"
               >
                 {[
-                  { id: 'lookup' as const, label: 'Track Order' },
                   { id: 'login' as const, label: 'Sign In' },
                   { id: 'register' as const, label: 'Create Account' },
+                  { id: 'lookup' as const, label: 'Guest Lookup' },
                 ].map((tab) => (
                   <button
                     key={tab.id}
@@ -378,11 +487,213 @@ export function CustomerPortal({
                 ))}
               </div>
 
+              {authTab === 'login' && (
+                <form onSubmit={handleLogin} className="space-y-4">
+                  <p className="text-sm text-[#98a2b8]">
+                    Sign in with your unique username or email address to manage your own projects, receipts, and messages.
+                  </p>
+                  <div>
+                    <label htmlFor="cu-identifier" className="block text-xs font-medium text-[#98a2b8] mb-1.5">
+                      Username or Email
+                    </label>
+                    <input
+                      id="cu-identifier"
+                      type="text"
+                      autoComplete="username"
+                      required
+                      value={loginIdentifier}
+                      onChange={(e) => setLoginIdentifier(e.target.value)}
+                      placeholder="your_username or you@example.com"
+                      className="w-full rounded-lg border border-[rgba(148,163,184,0.2)] bg-[#070910] px-3.5 py-2.5 text-sm text-[#f4f6fb] focus:border-[#7c3aed] focus:outline-none"
+                    />
+                  </div>
+                  <div>
+                    <label htmlFor="cu-pass" className="block text-xs font-medium text-[#98a2b8] mb-1.5">
+                      Password
+                    </label>
+                    <input
+                      id="cu-pass"
+                      type="password"
+                      autoComplete="current-password"
+                      required
+                      value={loginPassword}
+                      onChange={(e) => setLoginPassword(e.target.value)}
+                      placeholder="Enter your password"
+                      className="w-full rounded-lg border border-[rgba(148,163,184,0.2)] bg-[#070910] px-3.5 py-2.5 text-sm text-[#f4f6fb] focus:border-[#7c3aed] focus:outline-none"
+                    />
+                  </div>
+                  {error && <p className="text-xs text-[#f87171]" role="alert">{error}</p>}
+                  <button
+                    type="submit"
+                    disabled={busy}
+                    className="brand-accent-gradient w-full rounded-lg px-4 py-2.5 text-sm font-semibold text-white cursor-pointer disabled:opacity-60"
+                  >
+                    {busy ? 'Signing in…' : 'Sign In to My Account'}
+                  </button>
+                  <p className="pt-1 text-center text-xs text-[#98a2b8]">
+                    New to PRGZ SOLVEY?{' '}
+                    <button
+                      type="button"
+                      onClick={() => {
+                        setAuthTab('register');
+                        setError('');
+                      }}
+                      className="font-medium text-[#c4b5fd] hover:text-white cursor-pointer"
+                    >
+                      Create your account
+                    </button>
+                  </p>
+                </form>
+              )}
+
+              {authTab === 'register' && (
+                <form onSubmit={handleRegister} className="space-y-4">
+                  <p className="text-sm text-[#98a2b8]">
+                    Create your own private client account with a unique username and email. Each account is completely isolated.
+                  </p>
+                  <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+                    <div>
+                      <label htmlFor="rg-name" className="block text-xs font-medium text-[#98a2b8] mb-1">
+                        Full Name
+                      </label>
+                      <input
+                        id="rg-name"
+                        type="text"
+                        autoComplete="name"
+                        required
+                        value={regForm.name}
+                        onChange={(e) => setRegForm({ ...regForm, name: e.target.value })}
+                        placeholder="Your full name"
+                        className="w-full rounded-lg border border-[rgba(148,163,184,0.2)] bg-[#070910] px-3 py-2 text-sm text-[#f4f6fb] focus:border-[#7c3aed] focus:outline-none"
+                      />
+                    </div>
+                    <div>
+                      <label htmlFor="rg-username" className="block text-xs font-medium text-[#98a2b8] mb-1">
+                        Unique Username
+                      </label>
+                      <input
+                        id="rg-username"
+                        type="text"
+                        autoComplete="username"
+                        required
+                        minLength={3}
+                        maxLength={30}
+                        value={regForm.username}
+                        onChange={(e) => setRegForm({ ...regForm, username: e.target.value })}
+                        placeholder="e.g. aarav_patel"
+                        className="w-full rounded-lg border border-[rgba(148,163,184,0.2)] bg-[#070910] px-3 py-2 text-sm font-mono text-[#f4f6fb] focus:border-[#7c3aed] focus:outline-none"
+                      />
+                    </div>
+                  </div>
+                  <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+                    <div>
+                      <label htmlFor="rg-email" className="block text-xs font-medium text-[#98a2b8] mb-1">
+                        Email Address
+                      </label>
+                      <input
+                        id="rg-email"
+                        type="email"
+                        autoComplete="email"
+                        required
+                        value={regForm.email}
+                        onChange={(e) => setRegForm({ ...regForm, email: e.target.value })}
+                        placeholder="you@example.com"
+                        className="w-full rounded-lg border border-[rgba(148,163,184,0.2)] bg-[#070910] px-3 py-2 text-sm text-[#f4f6fb] focus:border-[#7c3aed] focus:outline-none"
+                      />
+                    </div>
+                    <div>
+                      <label htmlFor="rg-phone" className="block text-xs font-medium text-[#98a2b8] mb-1">
+                        WhatsApp Phone
+                      </label>
+                      <input
+                        id="rg-phone"
+                        type="tel"
+                        autoComplete="tel"
+                        required
+                        value={regForm.phone}
+                        onChange={(e) => setRegForm({ ...regForm, phone: e.target.value })}
+                        placeholder="+91 98765 43210"
+                        className="w-full rounded-lg border border-[rgba(148,163,184,0.2)] bg-[#070910] px-3 py-2 text-sm text-[#f4f6fb] focus:border-[#7c3aed] focus:outline-none"
+                      />
+                    </div>
+                  </div>
+                  <div>
+                    <label htmlFor="rg-company" className="block text-xs font-medium text-[#98a2b8] mb-1">
+                      Company (optional)
+                    </label>
+                    <input
+                      id="rg-company"
+                      type="text"
+                      autoComplete="organization"
+                      value={regForm.company}
+                      onChange={(e) => setRegForm({ ...regForm, company: e.target.value })}
+                      placeholder="Your company or brand"
+                      className="w-full rounded-lg border border-[rgba(148,163,184,0.2)] bg-[#070910] px-3 py-2 text-sm text-[#f4f6fb] focus:border-[#7c3aed] focus:outline-none"
+                    />
+                  </div>
+                  <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+                    <div>
+                      <label htmlFor="rg-pass" className="block text-xs font-medium text-[#98a2b8] mb-1">
+                        Password
+                      </label>
+                      <input
+                        id="rg-pass"
+                        type="password"
+                        autoComplete="new-password"
+                        required
+                        minLength={6}
+                        value={regForm.password}
+                        onChange={(e) => setRegForm({ ...regForm, password: e.target.value })}
+                        placeholder="Min 6 characters"
+                        className="w-full rounded-lg border border-[rgba(148,163,184,0.2)] bg-[#070910] px-3 py-2 text-sm text-[#f4f6fb] focus:border-[#7c3aed] focus:outline-none"
+                      />
+                    </div>
+                    <div>
+                      <label htmlFor="rg-pass-confirm" className="block text-xs font-medium text-[#98a2b8] mb-1">
+                        Confirm Password
+                      </label>
+                      <input
+                        id="rg-pass-confirm"
+                        type="password"
+                        autoComplete="new-password"
+                        required
+                        minLength={6}
+                        value={regForm.confirmPassword}
+                        onChange={(e) => setRegForm({ ...regForm, confirmPassword: e.target.value })}
+                        placeholder="Repeat password"
+                        className="w-full rounded-lg border border-[rgba(148,163,184,0.2)] bg-[#070910] px-3 py-2 text-sm text-[#f4f6fb] focus:border-[#7c3aed] focus:outline-none"
+                      />
+                    </div>
+                  </div>
+                  {error && <p className="text-xs text-[#f87171]" role="alert">{error}</p>}
+                  <button
+                    type="submit"
+                    disabled={busy}
+                    className="brand-accent-gradient inline-flex w-full items-center justify-center gap-2 rounded-lg px-4 py-2.5 text-sm font-semibold text-white cursor-pointer disabled:opacity-60"
+                  >
+                    <UserPlus className="w-4 h-4" />
+                    {busy ? 'Creating Account…' : 'Create Client Account'}
+                  </button>
+                  <p className="pt-1 text-center text-xs text-[#98a2b8]">
+                    Already registered?{' '}
+                    <button
+                      type="button"
+                      onClick={() => {
+                        setAuthTab('login');
+                        setError('');
+                      }}
+                      className="font-medium text-[#c4b5fd] hover:text-white cursor-pointer"
+                    >
+                      Sign in instead
+                    </button>
+                  </p>
+                </form>
+              )}
+
               {authTab === 'lookup' && (
                 <form onSubmit={handleLookupSubmit} className="space-y-4">
                   <p className="text-sm text-[#98a2b8]">
-                    View real-time order progress, download payment receipts, and inspect
-                    dispatched WhatsApp & Email notifications using your order number.
+                    Placed an order as a guest without creating an account? Enter your exact order number and email below to track it. Registered account orders require signing in.
                   </p>
                   <div>
                     <label htmlFor="lk-num" className="block text-xs font-medium text-[#98a2b8] mb-1.5">
@@ -394,7 +705,7 @@ export function CustomerPortal({
                       required
                       value={lookupOrderNumber}
                       onChange={(e) => setLookupOrderNumber(e.target.value)}
-                      placeholder="PS-1046"
+                      placeholder="e.g. PS-1048"
                       className="w-full rounded-lg border border-[rgba(148,163,184,0.2)] bg-[#070910] px-3.5 py-2.5 text-sm font-mono text-[#f4f6fb] focus:border-[#7c3aed] focus:outline-none"
                     />
                   </div>
@@ -408,7 +719,7 @@ export function CustomerPortal({
                       required
                       value={lookupEmail}
                       onChange={(e) => setLookupEmail(e.target.value)}
-                      placeholder="karthik@helvetialogistics.in"
+                      placeholder="you@example.com"
                       className="w-full rounded-lg border border-[rgba(148,163,184,0.2)] bg-[#070910] px-3.5 py-2.5 text-sm text-[#f4f6fb] focus:border-[#7c3aed] focus:outline-none"
                     />
                   </div>
@@ -419,150 +730,7 @@ export function CustomerPortal({
                     className="brand-accent-gradient inline-flex w-full items-center justify-center gap-2 rounded-lg px-4 py-2.5 text-sm font-semibold text-white cursor-pointer disabled:opacity-60"
                   >
                     <Search className="w-4 h-4" />
-                    {busy ? 'Looking up…' : 'View Order Status'}
-                  </button>
-                  <div className="flex flex-wrap justify-between gap-2 pt-1 text-xs">
-                    <button
-                      type="button"
-                      onClick={() => {
-                        setLookupOrderNumber('PS-1046');
-                        setLookupEmail('karthik@helvetialogistics.in');
-                        runOrderLookup('PS-1046', 'karthik@helvetialogistics.in');
-                      }}
-                      className="text-[#34d399] hover:text-white transition-colors cursor-pointer"
-                    >
-                      Try Approved order (PS-1046)
-                    </button>
-                    <button
-                      type="button"
-                      onClick={() => {
-                        setLookupOrderNumber('PS-1047');
-                        setLookupEmail('priya@auroracraft.in');
-                        runOrderLookup('PS-1047', 'priya@auroracraft.in');
-                      }}
-                      className="text-[#fbbf24] hover:text-white transition-colors cursor-pointer"
-                    >
-                      Try Pending Approval (PS-1047)
-                    </button>
-                  </div>
-                </form>
-              )}
-
-              {authTab === 'login' && (
-                <form onSubmit={handleLogin} className="space-y-4">
-                  <div>
-                    <label htmlFor="cu-email" className="block text-xs font-medium text-[#98a2b8] mb-1.5">
-                      Email
-                    </label>
-                    <input
-                      id="cu-email"
-                      type="email"
-                      required
-                      value={loginEmail}
-                      onChange={(e) => setLoginEmail(e.target.value)}
-                      className="w-full rounded-lg border border-[rgba(148,163,184,0.2)] bg-[#070910] px-3.5 py-2.5 text-sm text-[#f4f6fb] focus:border-[#7c3aed] focus:outline-none"
-                    />
-                  </div>
-                  <div>
-                    <label htmlFor="cu-pass" className="block text-xs font-medium text-[#98a2b8] mb-1.5">
-                      Password
-                    </label>
-                    <input
-                      id="cu-pass"
-                      type="password"
-                      required
-                      value={loginPassword}
-                      onChange={(e) => setLoginPassword(e.target.value)}
-                      className="w-full rounded-lg border border-[rgba(148,163,184,0.2)] bg-[#070910] px-3.5 py-2.5 text-sm text-[#f4f6fb] focus:border-[#7c3aed] focus:outline-none"
-                    />
-                  </div>
-                  {error && <p className="text-xs text-[#f87171]" role="alert">{error}</p>}
-                  <button
-                    type="submit"
-                    disabled={busy}
-                    className="brand-accent-gradient w-full rounded-lg px-4 py-2.5 text-sm font-semibold text-white cursor-pointer disabled:opacity-60"
-                  >
-                    {busy ? 'Signing in…' : 'Sign In to Portal'}
-                  </button>
-                </form>
-              )}
-
-              {authTab === 'register' && (
-                <form onSubmit={handleRegister} className="space-y-4">
-                  <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
-                    <div>
-                      <label htmlFor="rg-name" className="block text-xs font-medium text-[#98a2b8] mb-1">
-                        Full Name
-                      </label>
-                      <input
-                        id="rg-name"
-                        type="text"
-                        required
-                        value={regForm.name}
-                        onChange={(e) => setRegForm({ ...regForm, name: e.target.value })}
-                        className="w-full rounded-lg border border-[rgba(148,163,184,0.2)] bg-[#070910] px-3 py-2 text-sm text-[#f4f6fb] focus:border-[#7c3aed] focus:outline-none"
-                      />
-                    </div>
-                    <div>
-                      <label htmlFor="rg-phone" className="block text-xs font-medium text-[#98a2b8] mb-1">
-                        WhatsApp Phone
-                      </label>
-                      <input
-                        id="rg-phone"
-                        type="tel"
-                        required
-                        value={regForm.phone}
-                        onChange={(e) => setRegForm({ ...regForm, phone: e.target.value })}
-                        className="w-full rounded-lg border border-[rgba(148,163,184,0.2)] bg-[#070910] px-3 py-2 text-sm text-[#f4f6fb] focus:border-[#7c3aed] focus:outline-none"
-                      />
-                    </div>
-                  </div>
-                  <div>
-                    <label htmlFor="rg-email" className="block text-xs font-medium text-[#98a2b8] mb-1">
-                      Email Address
-                    </label>
-                    <input
-                      id="rg-email"
-                      type="email"
-                      required
-                      value={regForm.email}
-                      onChange={(e) => setRegForm({ ...regForm, email: e.target.value })}
-                      className="w-full rounded-lg border border-[rgba(148,163,184,0.2)] bg-[#070910] px-3 py-2 text-sm text-[#f4f6fb] focus:border-[#7c3aed] focus:outline-none"
-                    />
-                  </div>
-                  <div>
-                    <label htmlFor="rg-company" className="block text-xs font-medium text-[#98a2b8] mb-1">
-                      Company (optional)
-                    </label>
-                    <input
-                      id="rg-company"
-                      type="text"
-                      value={regForm.company}
-                      onChange={(e) => setRegForm({ ...regForm, company: e.target.value })}
-                      className="w-full rounded-lg border border-[rgba(148,163,184,0.2)] bg-[#070910] px-3 py-2 text-sm text-[#f4f6fb] focus:border-[#7c3aed] focus:outline-none"
-                    />
-                  </div>
-                  <div>
-                    <label htmlFor="rg-pass" className="block text-xs font-medium text-[#98a2b8] mb-1">
-                      Password
-                    </label>
-                    <input
-                      id="rg-pass"
-                      type="password"
-                      required
-                      minLength={6}
-                      value={regForm.password}
-                      onChange={(e) => setRegForm({ ...regForm, password: e.target.value })}
-                      className="w-full rounded-lg border border-[rgba(148,163,184,0.2)] bg-[#070910] px-3 py-2 text-sm text-[#f4f6fb] focus:border-[#7c3aed] focus:outline-none"
-                    />
-                  </div>
-                  {error && <p className="text-xs text-[#f87171]" role="alert">{error}</p>}
-                  <button
-                    type="submit"
-                    disabled={busy}
-                    className="brand-accent-gradient w-full rounded-lg px-4 py-2.5 text-sm font-semibold text-white cursor-pointer disabled:opacity-60"
-                  >
-                    {busy ? 'Creating Account…' : 'Create Client Account'}
+                    {busy ? 'Looking up…' : 'Track Guest Order'}
                   </button>
                 </form>
               )}
@@ -570,14 +738,18 @@ export function CustomerPortal({
 
             <div className="lg:col-span-6 flex flex-col justify-center space-y-6">
               <div className="border-t border-[rgba(148,163,184,0.16)] pt-6">
+                <div className="inline-flex items-center gap-2 text-xs font-medium text-[#c4b5fd] mb-2">
+                  <ShieldCheck className="w-4 h-4" />
+                  Private multi-client workspaces
+                </div>
                 <h2 className="text-lg font-semibold text-[#f4f6fb]">
-                  Everything inside your client workspace
+                  Everything inside your own client portal
                 </h2>
                 <ul className="mt-4 space-y-3 text-sm text-[#98a2b8]">
-                  <li>Live milestone tracker from Order Confirmed through final Delivered approval.</li>
-                  <li>One-click payment settlement for pending invoices with instant numbered receipts.</li>
-                  <li>Direct project timeline messaging to send feedback and revision notes.</li>
-                  <li>Complete archive of every WhatsApp and Email update dispatched for your build.</li>
+                  <li>Separate account per customer with unique username, unique email, and salted password hashing.</li>
+                  <li>Strict isolation: you only see your own orders, payment receipts, project messages, and alerts.</li>
+                  <li>Live milestone tracker from Order Received through Owner Approval, Payment, Production, and Delivery.</li>
+                  <li>Direct project timeline messaging to share feedback and approve final handoff securely.</li>
                 </ul>
               </div>
             </div>

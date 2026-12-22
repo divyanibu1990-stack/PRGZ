@@ -9,10 +9,12 @@ import {
   getAutomationEventsForStatusChange,
   isValidHttpUrl,
   normalizePhoneForWhatsApp,
+  normalizeUsername,
   renderTemplateMessage,
   resolveOrderPrice,
   formatPackagePrice,
   sanitizeCsvCell,
+  validateUsername,
 } from './agencyLogic';
 
 test('resolveOrderPrice honors custom price overrides and defaults to fixed INR total', () => {
@@ -121,3 +123,20 @@ test('sanitizeCsvCell neutralizes spreadsheet formula injection', () => {
   const doc = buildCsvDocument(['Name', 'Notes'], [['Nora', '=cmd()']]);
   assert.equal(doc, `"Name","Notes"\n"Nora","'=cmd()"`);
 });
+
+test('validateUsername enforces lowercase unique format and blocks reserved names', () => {
+  assert.equal(normalizeUsername('  Aarav_Patel.1  '), 'aarav_patel.1');
+  assert.deepEqual(validateUsername('  Aarav_Patel.1  '), {
+    ok: true,
+    username: 'aarav_patel.1',
+  });
+  assert.equal(validateUsername('ab').ok, false);
+  assert.equal(validateUsername('_invalid').ok, false);
+  assert.equal(validateUsername('invalid_').ok, false);
+  assert.equal(validateUsername('bad..name').ok, false);
+  assert.equal(validateUsername('bad name').ok, false);
+  assert.equal(validateUsername('Admin').ok, false);
+  assert.equal(validateUsername('owner').ok, false);
+  assert.equal(validateUsername('prgzsolvey').ok, false);
+});
+

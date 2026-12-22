@@ -170,6 +170,47 @@ export function isValidHttpUrl(value: string): boolean {
   }
 }
 
+export const RESERVED_USERNAMES = new Set([
+  'admin',
+  'administrator',
+  'owner',
+  'root',
+  'system',
+  'support',
+  'help',
+  'billing',
+  'staff',
+  'agency',
+  'prgz',
+  'prgzsolvey',
+]);
+
+export function normalizeUsername(raw: string): string {
+  return raw.trim().toLowerCase();
+}
+
+export function validateUsername(
+  raw: string
+): { ok: true; username: string } | { ok: false; error: string } {
+  const username = normalizeUsername(raw);
+  if (username.length < 3 || username.length > 30) {
+    return { ok: false, error: 'Username must be between 3 and 30 characters.' };
+  }
+  if (!/^[a-z0-9][a-z0-9._-]*[a-z0-9]$/.test(username)) {
+    return {
+      ok: false,
+      error: 'Username can use letters, numbers, dots, underscores, or hyphens, and must start and end with a letter or number.',
+    };
+  }
+  if (/\.\.|__|--/.test(username)) {
+    return { ok: false, error: 'Username cannot contain consecutive dots, underscores, or hyphens.' };
+  }
+  if (RESERVED_USERNAMES.has(username)) {
+    return { ok: false, error: 'That username is reserved. Please choose another one.' };
+  }
+  return { ok: true, username };
+}
+
 export function sanitizeCsvCell(value: unknown): string {
   const str = String(value ?? '');
   const trimmed = str.replace(/\r?\n/g, ' ');

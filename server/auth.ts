@@ -10,10 +10,21 @@ const TOKEN_TTL_MS = 1000 * 60 * 60 * 24; // 24 hours
 
 export interface TokenPayload {
   sub: string;
+  jti: string;
   role: 'customer' | 'admin';
   email: string;
   name: string;
+  username?: string;
   exp: number;
+}
+
+const revokedTokenIds = new Map<string, number>();
+
+function pruneRevokedTokens(): void {
+  const now = Date.now();
+  for (const [jti, exp] of revokedTokenIds.entries()) {
+    if (exp <= now) revokedTokenIds.delete(jti);
+  }
 }
 
 export interface AuthenticatedRequest extends Request {
@@ -67,9 +78,10 @@ function base64UrlDecode(input: string): string {
   return Buffer.from(normalized + '='.repeat(padLen), 'base64').toString('utf8');
 }
 
-export function signToken(payload: Omit<TokenPayload, 'exp'>): string {
+export function signToken(payload: Omit<TokenPayload, 'exp' | 'jti'>): string {
   const fullPayload: TokenPayload = {
     ...payload,
+    jti: crypto.randomBytes(16).toString('hex'),
     exp: Date.now() + TOKEN_TTL_MS,
   };
   const encoded = base64UrlEncode(JSON.stringify(fullPayload));
@@ -95,11 +107,20 @@ export function verifyToken(token: string): TokenPayload | null {
       return null;
     }
     if (parsed.role !== 'customer' && parsed.role !== 'admin') return null;
-    if (!parsed.sub || !parsed.email) return null;
+    if (!parsed.sub || !parsed.email || !parsed.jti) return null;
+    pruneRevokedTokens();
+    if (revokedTokenIds.has(parsed.jti)) return null;
     return parsed;
   } catch {
     return null;
   }
+}
+
+export function revokeToken(token: string): void {
+  const payload = verifyToken(token);
+  if (!payload) return;
+  pruneRevokedTokens();
+  revokedTokenIds.set(payload.jti, payload.exp);
 }
 
 export function extractBearerToken(req: Request): string | null {
