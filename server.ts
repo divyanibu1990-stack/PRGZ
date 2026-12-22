@@ -1,0 +1,1337 @@
+import 'dotenv/config';
+import express, { type Request, type Response } from 'express';
+import fs from 'node:fs';
+import path from 'node:path';
+import { z } from 'zod';
+import { createServer as createViteServer } from 'vite';
+import type {
+  AdminOverviewStats,
+  AutomationChannel,
+  AutomationEvent,
+  OrderRecord,
+  OrderStatus,
+  PaymentMethod,
+  PaymentStatus,
+  RealtimeEventPayload,
+} from './src/shared/types';
+import {
+  AGENCY_ADD_ONS,
+  canCustomerPayOrder,
+  formatCurrency,
+  getAutomationEventsForStatusChange,
+  isValidHttpUrl,
+  ORDER_STATUS_LABELS,
+  resolveOrderPrice,
+  STATUS_PROGRESS_MAP,
+} from './src/utils/agencyLogic';
+import {
+  hashPassword,
+  optionalAuth,
+  requireAdmin,
+  requireAuth,
+  safeCompareStrings,
+  signToken,
+  verifyPassword,
+  type AuthenticatedRequest,
+} from './server/auth';
+import {
+  loadDb,
+  makeId,
+  recalculateCustomerStats,
+  saveDb,
+  toPublicCustomer,
+} from './server/db';
+import {
+  dispatchAutomationsForEvent,
+  getAutomationConfigStatus,
+} from './server/automation';
+
+const PORT = Number(process.env.PORT) || 3000;
+
+const registerSchema = z.object({
+  name: z.string().trim().min(2).max(100),
+  email: z.string().trim().email().max(150),
+  phone: z.string().trim().min(7).max(30),
+  company: z.string().trim().max(100).optional().default(''),
+  country: z.string().trim().max(80).optional().default(''),
+  password: z.string().min(6).max(120),
+});
+
+const loginSchema = z.object({
+  email: z.string().trim().email().max(150),
+  password: z.string().min(1).max(120),
+});
+
+const adminPasswordSchema = z.object({
+  password: z.string().min(6, 'Password must be at least 6 characters.').max(120),
+});
+
+const createOrderSchema = z.object({
+  serviceId: z.string().trim().min(1).max(80),
+  addOnIds: z.array(z.string().trim().max(80)).max(10).optional().default([]),
+  customerName: z.string().trim().min(2).max(100),
+  customerEmail: z.string().trim().email().max(150),
+  customerPhone: z.string().trim().min(7).max(30),
+  company: z.string().trim().max(100).optional().default(''),
+  country: z.string().trim().max(80).optional().default(''),
+  projectTitle: z.string().trim().min(3).max(120),
+  projectBrief: z.string().trim().min(10).max(2000),
+  paymentMethod: z.enum(['card', 'upi', 'bank_transfer', 'stripe_link']).default('card'),
+  payNow: z.boolean().optional().default(false),
+  whatsappOptIn: z.boolean().optional().default(true),
+  emailOptIn: z.boolean().optional().default(true),
+  accountPassword: z.string().min(6).max(120).optional().or(z.literal('')),
+  customAmount: z.number().finite().min(1).max(1000000).optional(),
+});
+
+const payOrderSchema = z.object({
+  method: z.enum(['card', 'upi', 'bank_transfer', 'stripe_link']).optional(),
+  referenceCode: z.string().trim().max(80).optional(),
+  email: z.string().trim().email().optional(),
+});
+
+const orderLookupSchema = z.object({
+  orderNumber: z.string().trim().min(3).max(40),
+  email: z.string().trim().email().max(150),
+});
+
+const inquirySchema = z.object({
+  name: z.string().trim().min(2).max(100),
+  email: z.string().trim().email().max(150),
+  phone: z.string().trim().min(7).max(30),
+  company: z.string().trim().max(100).optional().default(''),
+  serviceInterest: z.string().trim().min(2).max(120),
+  budgetRange: z.string().trim().min(2).max(80),
+  message: z.string().trim().min(10).max(2000),
+});
+
+const updateOrderSchema = z.object({
+  status: z
+    .enum([
+      'awaiting_approval',
+      'approved',
+      'confirmed',
+      'paid',
+      'in_progress',
+      'review',
+      'ready',
+      'delivered',
+      'cancelled',
+    ])
+    .optional(),
+  ownerApproved: z.boolean().optional(),
+  approveOrder: z.boolean().optional(),
+  rejectionReason: z.string().trim().max(400).optional(),
+  paymentStatus: z.enum(['pending', 'succeeded', 'refunded', 'failed']).optional(),
+  deliverableUrl: z.string().trim().max(300).optional(),
+  totalAmount: z.number().finite().min(0).max(10000000).optional(),
+  note: z.string().trim().max(800).optional(),
+  notifyCustomer: z.boolean().optional().default(true),
+});
+
+const servicePayloadSchema = z.object({
+  name: z.string().trim().min(3).max(100),
+  category: z.string().trim().min(2).max(60),
+  tagline: z.string().trim().min(5).max(160),
+  description: z.string().trim().min(10).max(800),
+  price: z.number().finite().min(0).max(10000000),
+  deliveryDays: z.number().int().min(1).max(365),
+  revisions: z.number().int().min(0).max(50),
+  features: z.array(z.string().trim().min(2).max(140)).min(1).max(10),
+  featured: z.boolean().optional().default(false),
+  active: z.boolean().optional().default(true),
+});
+
+const updateCustomerSchema = z.object({
+  name: z.string().trim().min(2).max(100).optional(),
+  phone: z.string().trim().min(7).max(30).optional(),
+  company: z.string().trim().max(100).optional(),
+  country: z.string().trim().max(80).optional(),
+  notes: z.string().trim().max(1000).optional(),
+});
+
+const updateTemplateSchema = z.object({
+  subject: z.string().trim().min(2).max(180),
+  body: z.string().trim().min(10).max(2000),
+  enabled: z.boolean(),
+});
+
+function buildAdminOverview(db: ReturnType<typeof loadDb>): AdminOverviewStats {
+  const succeededPayments = db.payments.filter((p) => p.status === 'succeeded');
+  const totalRevenue =
+    Math.round(succeededPayments.reduce((sum, p) => sum + p.amount, 0) * 100) / 100;
+  const pendingRevenue =
+    Math.round(
+      db.orders
+        .filter((o) => o.paymentStatus === 'pending' && o.status !== 'cancelled')
+        .reduce((sum, o) => sum + o.totalAmount, 0) * 100
+    ) / 100;
+
+  const activeOrders = db.orders.filter(
+    (o) =>
+      o.status === 'awaiting_approval' ||
+      o.status === 'approved' ||
+      o.status === 'confirmed' ||
+      o.status === 'paid' ||
+      o.status === 'in_progress' ||
+      o.status === 'review'
+  ).length;
+  const readyOrders = db.orders.filter((o) => o.status === 'ready').length;
+  const paidOrdersCount = db.orders.filter((o) => o.paymentStatus === 'succeeded').length;
+  const conversionRate =
+    db.orders.length > 0 ? Math.round((paidOrdersCount / db.orders.length) * 100) : 0;
+
+  // Build 6-month revenue timeline anchored to actual payments
+  const months: { month: string; key: string; revenue: number; orders: number }[] = [];
+  const now = new Date();
+  for (let i = 5; i >= 0; i -= 1) {
+    const d = new Date(Date.UTC(now.getUTCFullYear(), now.getUTCMonth() - i, 1));
+    const key = `${d.getUTCFullYear()}-${String(d.getUTCMonth() + 1).padStart(2, '0')}`;
+    const label = d.toLocaleDateString('en-IN', { month: 'short' });
+    months.push({ month: label, key, revenue: 0, orders: 0 });
+  }
+  for (const p of succeededPayments) {
+    const d = new Date(p.createdAt);
+    const key = `${d.getUTCFullYear()}-${String(d.getUTCMonth() + 1).padStart(2, '0')}`;
+    const bucket = months.find((m) => m.key === key);
+    if (bucket) bucket.revenue = Math.round((bucket.revenue + p.amount) * 100) / 100;
+  }
+  for (const o of db.orders) {
+    const d = new Date(o.createdAt);
+    const key = `${d.getUTCFullYear()}-${String(d.getUTCMonth() + 1).padStart(2, '0')}`;
+    const bucket = months.find((m) => m.key === key);
+    if (bucket) bucket.orders += 1;
+  }
+
+  const statuses: OrderStatus[] = [
+    'awaiting_approval',
+    'approved',
+    'paid',
+    'in_progress',
+    'review',
+    'ready',
+    'delivered',
+  ];
+  const ordersByStatus = statuses.map((status) => ({
+    status,
+    label: ORDER_STATUS_LABELS[status],
+    count: db.orders.filter((o) => o.status === status).length,
+  }));
+
+  const serviceAgg = new Map<string, { serviceName: string; revenue: number; count: number }>();
+  for (const o of db.orders) {
+    if (o.status === 'cancelled') continue;
+    const prev = serviceAgg.get(o.serviceName) || {
+      serviceName: o.serviceName,
+      revenue: 0,
+      count: 0,
+    };
+    prev.count += 1;
+    if (o.paymentStatus === 'succeeded') prev.revenue += o.totalAmount;
+    serviceAgg.set(o.serviceName, prev);
+  }
+  const topServices = Array.from(serviceAgg.values())
+    .sort((a, b) => b.revenue - a.revenue)
+    .slice(0, 5);
+
+  return {
+    totalRevenue,
+    pendingRevenue,
+    totalOrders: db.orders.length,
+    activeOrders,
+    readyOrders,
+    totalCustomers: db.customers.length,
+    conversionRate,
+    automationSentCount: db.automationLogs.filter((l) => l.status === 'sent').length,
+    openInquiries: db.inquiries.filter((i) => i.status === 'new').length,
+    monthlyRevenue: months.map(({ month, revenue, orders }) => ({ month, revenue, orders })),
+    ordersByStatus,
+    topServices,
+  };
+}
+
+function getEnvAdminPasscode(): string {
+  return process.env.ADMIN_PASSCODE?.trim() || '';
+}
+
+function appendTimeline(
+  order: OrderRecord,
+  author: 'client' | 'agency' | 'system',
+  authorName: string,
+  message: string
+): void {
+  order.timeline.push({
+    id: makeId('tl'),
+    author,
+    authorName,
+    message,
+    createdAt: new Date().toISOString(),
+  });
+  order.updatedAt = new Date().toISOString();
+}
+
+async function startServer() {
+  const app = express();
+  app.disable('x-powered-by');
+  app.use(express.json({ limit: '1mb' }));
+
+  // Ensure DB is initialized on startup
+  loadDb();
+
+  // Real-time Server-Sent Events hub (non-PII metadata only — clients refetch authorized endpoints)
+  const sseClients = new Set<Response>();
+
+  const broadcastEvent = (
+    event: Omit<RealtimeEventPayload, 'id' | 'timestamp'>
+  ) => {
+    const payload: RealtimeEventPayload = {
+      ...event,
+      id: makeId('evt'),
+      timestamp: new Date().toISOString(),
+    };
+    const serialized = `data: ${JSON.stringify(payload)}\n\n`;
+    for (const client of sseClients) {
+      try {
+        client.write(serialized);
+      } catch {
+        sseClients.delete(client);
+      }
+    }
+  };
+
+  app.get('/api/events', (req: Request, res: Response) => {
+    res.setHeader('Content-Type', 'text/event-stream');
+    res.setHeader('Cache-Control', 'no-cache, no-transform');
+    res.setHeader('Connection', 'keep-alive');
+    res.setHeader('X-Accel-Buffering', 'no');
+    res.flushHeaders?.();
+
+    const hello: RealtimeEventPayload = {
+      id: makeId('evt'),
+      type: 'connected',
+      timestamp: new Date().toISOString(),
+    };
+    res.write(`data: ${JSON.stringify(hello)}\n\n`);
+    sseClients.add(res);
+
+    const heartbeat = setInterval(() => {
+      try {
+        res.write(': ping\n\n');
+      } catch {
+        clearInterval(heartbeat);
+        sseClients.delete(res);
+      }
+    }, 25000);
+
+    req.on('close', () => {
+      clearInterval(heartbeat);
+      sseClients.delete(res);
+    });
+  });
+
+  // --- Public API ---
+  app.get('/api/health', (_req: Request, res: Response) => {
+    res.json({ ok: true, service: 'PRGZ SOLVEY API' });
+  });
+
+  app.get('/api/public/catalog', (_req: Request, res: Response) => {
+    const db = loadDb();
+    res.json({
+      services: db.services.filter((s) => s.active),
+      addOns: AGENCY_ADD_ONS,
+      automationMode: getAutomationConfigStatus(),
+    });
+  });
+
+  app.post('/api/public/inquiries', (req: Request, res: Response) => {
+    const parsed = inquirySchema.safeParse(req.body);
+    if (!parsed.success) {
+      res.status(400).json({ error: parsed.error.issues[0]?.message || 'Invalid inquiry data.' });
+      return;
+    }
+    const db = loadDb();
+    const record = {
+      id: makeId('inq'),
+      ...parsed.data,
+      status: 'new' as const,
+      createdAt: new Date().toISOString(),
+    };
+    db.inquiries.unshift(record);
+    saveDb(db);
+    broadcastEvent({
+      type: 'inquiry:created',
+      summary: 'New project inquiry received.',
+    });
+    res.status(201).json({ inquiry: record });
+  });
+
+  app.post('/api/public/orders', optionalAuth, async (req: AuthenticatedRequest, res: Response) => {
+    const parsed = createOrderSchema.safeParse(req.body);
+    if (!parsed.success) {
+      res.status(400).json({ error: parsed.error.issues[0]?.message || 'Invalid order details.' });
+      return;
+    }
+    const input = parsed.data;
+    const db = loadDb();
+    const service = db.services.find((s) => s.id === input.serviceId && s.active);
+    if (!service) {
+      res.status(404).json({ error: 'Selected service package was not found.' });
+      return;
+    }
+
+    const selectedAddOns = AGENCY_ADD_ONS.filter((a) => input.addOnIds.includes(a.id)).map((a) => ({
+      id: a.id,
+      name: a.name,
+      price: a.price,
+    }));
+    const hasCustomPrice = typeof input.customAmount === 'number' && input.customAmount >= 1;
+    const totals = resolveOrderPrice(
+      service.price,
+      selectedAddOns.map((a) => a.price),
+      hasCustomPrice ? input.customAmount : undefined
+    );
+    // Strict owner-approval gate: every new order starts awaiting owner approval before payment unlocks.
+    const settleNow = false;
+
+    const emailNormalized = input.customerEmail.toLowerCase();
+    let customer = db.customers.find((c) => c.email.toLowerCase() === emailNormalized);
+    let issuedToken: string | undefined;
+
+    if (!customer) {
+      customer = {
+        id: makeId('cust'),
+        name: input.customerName,
+        email: emailNormalized,
+        phone: input.customerPhone,
+        company: input.company || '',
+        country: input.country || 'India',
+        notes: '',
+        totalOrders: 0,
+        totalSpent: 0,
+        hasAccount: Boolean(input.accountPassword),
+        passwordHash: input.accountPassword ? hashPassword(input.accountPassword) : undefined,
+        createdAt: new Date().toISOString(),
+        lastActiveAt: new Date().toISOString(),
+      };
+      db.customers.unshift(customer);
+    } else {
+      customer.name = input.customerName;
+      customer.phone = input.customerPhone;
+      if (input.company) customer.company = input.company;
+      if (input.country) customer.country = input.country;
+      customer.lastActiveAt = new Date().toISOString();
+      if (input.accountPassword && !customer.passwordHash) {
+        customer.passwordHash = hashPassword(input.accountPassword);
+        customer.hasAccount = true;
+      }
+    }
+
+    if (input.accountPassword && customer.passwordHash && verifyPassword(input.accountPassword, customer.passwordHash)) {
+      issuedToken = signToken({
+        sub: customer.id,
+        role: 'customer',
+        email: customer.email,
+        name: customer.name,
+      });
+    }
+
+    const orderNumber = `PS-${db.orderSeq}`;
+    db.orderSeq += 1;
+    const dueDate = new Date(Date.now() + service.deliveryDays * 24 * 60 * 60 * 1000).toISOString();
+    const now = new Date().toISOString();
+
+    const order: OrderRecord = {
+      id: makeId('ord'),
+      orderNumber,
+      customerId: customer.id,
+      customerName: customer.name,
+      customerEmail: customer.email,
+      customerPhone: customer.phone,
+      serviceId: service.id,
+      serviceName: service.name,
+      addOns: selectedAddOns,
+      projectTitle: input.projectTitle,
+      projectBrief: input.projectBrief,
+      subtotal: totals.subtotal,
+      discount: totals.discount,
+      totalAmount: totals.totalAmount,
+      pricingMode: totals.pricingMode,
+      ownerApproved: false,
+      status: 'awaiting_approval',
+      paymentStatus: 'pending',
+      paymentMethod: input.paymentMethod,
+      dueDate,
+      deliverableUrl: '',
+      whatsappOptIn: input.whatsappOptIn,
+      emailOptIn: input.emailOptIn,
+      progress: STATUS_PROGRESS_MAP.awaiting_approval,
+      timeline: [],
+      createdAt: now,
+      updatedAt: now,
+    };
+
+    appendTimeline(
+      order,
+      'system',
+      'PRGZ SOLVEY Automation',
+      hasCustomPrice
+        ? `Custom quote order ${orderNumber} submitted for ${service.name} (proposed budget: ${formatCurrency(order.totalAmount)}). Waiting for owner approval.`
+        : `Order ${orderNumber} submitted for ${service.name} (${formatCurrency(order.totalAmount)}). Waiting for owner approval before payment unlocks.`
+    );
+
+    const receiptNumber = `RCP-${db.receiptSeq}`;
+    db.receiptSeq += 1;
+    const payment = {
+      id: makeId('pay'),
+      receiptNumber,
+      orderId: order.id,
+      orderNumber: order.orderNumber,
+      customerId: customer.id,
+      customerName: customer.name,
+      customerEmail: customer.email,
+      amount: order.totalAmount,
+      currency: 'INR',
+      method: input.paymentMethod,
+      status: (settleNow ? 'succeeded' : 'pending') as PaymentStatus,
+      referenceCode: `HOLD-${orderNumber}`,
+      notes: 'Payment locked until owner approves this order.',
+      createdAt: now,
+    };
+
+    db.orders.unshift(order);
+    db.payments.unshift(payment);
+    recalculateCustomerStats(db, customer.id);
+
+    const automationLogs = await dispatchAutomationsForEvent(db, order, 'order_confirmed');
+
+    saveDb(db);
+    broadcastEvent({
+      type: 'order:created',
+      orderId: order.id,
+      orderNumber: order.orderNumber,
+      status: order.status,
+      summary: `New order ${order.orderNumber} awaiting owner approval.`,
+    });
+
+    res.status(201).json({
+      order,
+      payment,
+      automationLogs,
+      token: issuedToken,
+      user: issuedToken
+        ? {
+            role: 'customer',
+            id: customer.id,
+            name: customer.name,
+            email: customer.email,
+            phone: customer.phone,
+            company: customer.company,
+          }
+        : undefined,
+    });
+  });
+
+  app.post('/api/public/orders/:id/pay', optionalAuth, async (req: AuthenticatedRequest, res: Response) => {
+    const parsed = payOrderSchema.safeParse(req.body ?? {});
+    if (!parsed.success) {
+      res.status(400).json({ error: 'Invalid payment payload.' });
+      return;
+    }
+    const db = loadDb();
+    const order = db.orders.find((o) => o.id === req.params.id);
+    if (!order) {
+      res.status(404).json({ error: 'Order not found.' });
+      return;
+    }
+
+    const isOwner = req.user?.role === 'customer' && req.user.sub === order.customerId;
+    const isAdminUser = req.user?.role === 'admin';
+    const emailMatches =
+      parsed.data.email &&
+      parsed.data.email.toLowerCase() === order.customerEmail.toLowerCase();
+
+    if (!isOwner && !isAdminUser && !emailMatches) {
+      res.status(403).json({ error: 'Verify your order email or sign in to complete payment.' });
+      return;
+    }
+
+    if (order.paymentStatus === 'succeeded') {
+      const existingPayment = db.payments.find((p) => p.orderId === order.id && p.status === 'succeeded');
+      res.json({ order, payment: existingPayment, automationLogs: [] });
+      return;
+    }
+
+    // Strict owner approval enforcement: payment is blocked until owner approves the order
+    if (!canCustomerPayOrder(order)) {
+      res.status(403).json({
+        error:
+          order.status === 'cancelled'
+            ? 'This order has been cancelled and cannot be paid.'
+            : 'Payment is locked until the PRGZ SOLVEY owner approves this order.',
+      });
+      return;
+    }
+
+    const method: PaymentMethod = parsed.data.method ?? order.paymentMethod;
+    order.paymentMethod = method;
+    order.paymentStatus = 'succeeded';
+    if (order.status === 'approved' || order.status === 'confirmed') {
+      order.status = 'paid';
+      order.progress = STATUS_PROGRESS_MAP.paid;
+    }
+
+    let payment = db.payments.find((p) => p.orderId === order.id && p.status === 'pending');
+    const refCode =
+      parsed.data.referenceCode || `TXN-${Math.random().toString(36).slice(2, 8).toUpperCase()}`;
+
+    if (payment) {
+      payment.status = 'succeeded';
+      payment.currency = 'INR';
+      payment.method = method;
+      payment.referenceCode = refCode;
+      payment.notes = 'Payment confirmed and verified.';
+      payment.createdAt = new Date().toISOString();
+    } else {
+      const receiptNumber = `RCP-${db.receiptSeq}`;
+      db.receiptSeq += 1;
+      payment = {
+        id: makeId('pay'),
+        receiptNumber,
+        orderId: order.id,
+        orderNumber: order.orderNumber,
+        customerId: order.customerId,
+        customerName: order.customerName,
+        customerEmail: order.customerEmail,
+        amount: order.totalAmount,
+        currency: 'INR',
+        method,
+        status: 'succeeded',
+        referenceCode: refCode,
+        notes: 'Payment confirmed and verified.',
+        createdAt: new Date().toISOString(),
+      };
+      db.payments.unshift(payment);
+    }
+
+    appendTimeline(
+      order,
+      'system',
+      'PRGZ SOLVEY Billing',
+      `Payment of ${formatCurrency(order.totalAmount)} succeeded (${refCode}). Receipt ${payment.receiptNumber} issued.`
+    );
+
+    recalculateCustomerStats(db, order.customerId);
+    const automationLogs = await dispatchAutomationsForEvent(db, order, 'payment_successful');
+    saveDb(db);
+    broadcastEvent({
+      type: 'order:paid',
+      orderId: order.id,
+      orderNumber: order.orderNumber,
+      status: order.status,
+      summary: `Payment received for order ${order.orderNumber}.`,
+    });
+
+    res.json({ order, payment, automationLogs });
+  });
+
+  app.post('/api/public/orders/lookup', (req: Request, res: Response) => {
+    const parsed = orderLookupSchema.safeParse(req.body);
+    if (!parsed.success) {
+      res.status(400).json({ error: 'Enter both a valid order number and email address.' });
+      return;
+    }
+    const db = loadDb();
+    const order = db.orders.find(
+      (o) =>
+        o.orderNumber.toLowerCase() === parsed.data.orderNumber.toLowerCase() &&
+        o.customerEmail.toLowerCase() === parsed.data.email.toLowerCase()
+    );
+    if (!order) {
+      res.status(404).json({ error: 'No matching order found for that order number and email.' });
+      return;
+    }
+    const payments = db.payments.filter((p) => p.orderId === order.id);
+    const automationLogs = db.automationLogs.filter((l) => l.orderId === order.id);
+    res.json({ order, payments, automationLogs });
+  });
+
+  // --- Customer Auth ---
+  app.post('/api/auth/register', (req: Request, res: Response) => {
+    const parsed = registerSchema.safeParse(req.body);
+    if (!parsed.success) {
+      res.status(400).json({ error: parsed.error.issues[0]?.message || 'Invalid registration data.' });
+      return;
+    }
+    const db = loadDb();
+    const emailNorm = parsed.data.email.toLowerCase();
+    let customer = db.customers.find((c) => c.email.toLowerCase() === emailNorm);
+    if (customer && customer.passwordHash) {
+      res.status(409).json({ error: 'An account with this email already exists. Please sign in.' });
+      return;
+    }
+    const passwordHash = hashPassword(parsed.data.password);
+    if (customer) {
+      customer.name = parsed.data.name;
+      customer.phone = parsed.data.phone;
+      if (parsed.data.company) customer.company = parsed.data.company;
+      if (parsed.data.country) customer.country = parsed.data.country;
+      customer.passwordHash = passwordHash;
+      customer.hasAccount = true;
+      customer.lastActiveAt = new Date().toISOString();
+    } else {
+      customer = {
+        id: makeId('cust'),
+        name: parsed.data.name,
+        email: emailNorm,
+        phone: parsed.data.phone,
+        company: parsed.data.company || '',
+        country: parsed.data.country || '',
+        notes: '',
+        totalOrders: 0,
+        totalSpent: 0,
+        hasAccount: true,
+        passwordHash,
+        createdAt: new Date().toISOString(),
+        lastActiveAt: new Date().toISOString(),
+      };
+      db.customers.unshift(customer);
+    }
+    saveDb(db);
+
+    const token = signToken({
+      sub: customer.id,
+      role: 'customer',
+      email: customer.email,
+      name: customer.name,
+    });
+    res.status(201).json({
+      token,
+      user: {
+        role: 'customer',
+        id: customer.id,
+        name: customer.name,
+        email: customer.email,
+        phone: customer.phone,
+        company: customer.company,
+      },
+    });
+  });
+
+  app.post('/api/auth/login', (req: Request, res: Response) => {
+    const parsed = loginSchema.safeParse(req.body);
+    if (!parsed.success) {
+      res.status(400).json({ error: 'Enter a valid email and password.' });
+      return;
+    }
+    const db = loadDb();
+    const customer = db.customers.find(
+      (c) => c.email.toLowerCase() === parsed.data.email.toLowerCase()
+    );
+    if (!customer || !customer.passwordHash || !verifyPassword(parsed.data.password, customer.passwordHash)) {
+      res.status(401).json({ error: 'Invalid email or password.' });
+      return;
+    }
+    customer.lastActiveAt = new Date().toISOString();
+    saveDb(db);
+
+    const token = signToken({
+      sub: customer.id,
+      role: 'customer',
+      email: customer.email,
+      name: customer.name,
+    });
+    res.json({
+      token,
+      user: {
+        role: 'customer',
+        id: customer.id,
+        name: customer.name,
+        email: customer.email,
+        phone: customer.phone,
+        company: customer.company,
+      },
+    });
+  });
+
+  app.get('/api/auth/me', requireAuth, (req: AuthenticatedRequest, res: Response) => {
+    const user = req.user!;
+    if (user.role === 'admin') {
+      const db = loadDb();
+      res.json({
+        user: {
+          role: 'admin',
+          id: 'admin',
+          name: db.adminName,
+          email: db.adminEmail,
+        },
+      });
+      return;
+    }
+    const db = loadDb();
+    const customer = db.customers.find((c) => c.id === user.sub);
+    if (!customer) {
+      res.status(404).json({ error: 'Account not found.' });
+      return;
+    }
+    res.json({
+      user: {
+        role: 'customer',
+        id: customer.id,
+        name: customer.name,
+        email: customer.email,
+        phone: customer.phone,
+        company: customer.company,
+      },
+    });
+  });
+
+  // --- Customer Portal Routes ---
+  app.get('/api/customer/dashboard', requireAuth, (req: AuthenticatedRequest, res: Response) => {
+    if (req.user?.role !== 'customer') {
+      res.status(403).json({ error: 'Customer account required.' });
+      return;
+    }
+    const db = loadDb();
+    const customer = db.customers.find((c) => c.id === req.user!.sub);
+    if (!customer) {
+      res.status(404).json({ error: 'Customer profile not found.' });
+      return;
+    }
+    const orders = db.orders.filter((o) => o.customerId === customer.id);
+    const payments = db.payments.filter((p) => p.customerId === customer.id);
+    const automationLogs = db.automationLogs.filter((l) => l.customerId === customer.id);
+    res.json({
+      customer: toPublicCustomer(customer),
+      orders,
+      payments,
+      automationLogs,
+    });
+  });
+
+  app.post('/api/customer/orders/:id/message', requireAuth, (req: AuthenticatedRequest, res: Response) => {
+    const message = typeof req.body?.message === 'string' ? req.body.message.trim() : '';
+    if (message.length < 2 || message.length > 800) {
+      res.status(400).json({ error: 'Message must be between 2 and 800 characters.' });
+      return;
+    }
+    const db = loadDb();
+    const order = db.orders.find((o) => o.id === req.params.id);
+    if (!order || order.customerId !== req.user?.sub) {
+      res.status(404).json({ error: 'Order not found.' });
+      return;
+    }
+    appendTimeline(order, 'client', order.customerName, message);
+    saveDb(db);
+    broadcastEvent({
+      type: 'order:message',
+      orderId: order.id,
+      orderNumber: order.orderNumber,
+      summary: `New customer message on ${order.orderNumber}.`,
+    });
+    res.json({ order });
+  });
+
+  app.post('/api/customer/orders/:id/approve', requireAuth, (req: AuthenticatedRequest, res: Response) => {
+    const db = loadDb();
+    const order = db.orders.find((o) => o.id === req.params.id);
+    if (!order || order.customerId !== req.user?.sub) {
+      res.status(404).json({ error: 'Order not found.' });
+      return;
+    }
+    if (order.status !== 'ready') {
+      res.status(400).json({ error: 'Only orders marked Ready can be approved as Delivered.' });
+      return;
+    }
+    order.status = 'delivered';
+    order.progress = 100;
+    appendTimeline(order, 'client', order.customerName, 'Approved final deliverable and completed order.');
+    saveDb(db);
+    broadcastEvent({
+      type: 'order:updated',
+      orderId: order.id,
+      orderNumber: order.orderNumber,
+      status: order.status,
+      summary: `Order ${order.orderNumber} marked Delivered by customer.`,
+    });
+    res.json({ order });
+  });
+
+  // --- Admin Auth & First-Run Setup ---
+  app.get('/api/admin/status', (_req: Request, res: Response) => {
+    const db = loadDb();
+    const envPasscodeSet = Boolean(getEnvAdminPasscode());
+    const claimed = Boolean(db.adminCredentialHash);
+    res.json({
+      configuredViaEnv: envPasscodeSet,
+      claimed,
+      needsFirstRunSetup: !envPasscodeSet && !claimed,
+    });
+  });
+
+  app.post('/api/admin/claim', (req: Request, res: Response) => {
+    const db = loadDb();
+    if (getEnvAdminPasscode()) {
+      res.status(409).json({
+        error: 'ADMIN_PASSCODE is already configured via environment variables.',
+      });
+      return;
+    }
+    if (db.adminCredentialHash) {
+      res.status(409).json({
+        error: 'Admin password has already been claimed. Please sign in.',
+      });
+      return;
+    }
+    const parsed = adminPasswordSchema.safeParse(req.body);
+    if (!parsed.success) {
+      res.status(400).json({ error: parsed.error.issues[0]?.message || 'Invalid password.' });
+      return;
+    }
+    db.adminCredentialHash = hashPassword(parsed.data.password);
+    saveDb(db);
+
+    const token = signToken({
+      sub: 'admin',
+      role: 'admin',
+      email: db.adminEmail,
+      name: db.adminName,
+    });
+    res.status(201).json({
+      token,
+      user: {
+        role: 'admin',
+        id: 'admin',
+        name: db.adminName,
+        email: db.adminEmail,
+      },
+    });
+  });
+
+  app.post('/api/admin/login', (req: Request, res: Response) => {
+    const parsed = adminPasswordSchema.safeParse(req.body);
+    if (!parsed.success) {
+      res.status(400).json({ error: 'Enter your admin password.' });
+      return;
+    }
+    const db = loadDb();
+    const envPasscode = getEnvAdminPasscode();
+    let valid = false;
+
+    if (envPasscode) {
+      // Configured environment secret always overrides claimed fallback hash
+      valid = safeCompareStrings(parsed.data.password, envPasscode);
+    } else if (db.adminCredentialHash) {
+      valid = verifyPassword(parsed.data.password, db.adminCredentialHash);
+    } else {
+      res.status(409).json({
+        error: 'No admin password is set yet. Use the first-run setup form to claim it.',
+      });
+      return;
+    }
+
+    if (!valid) {
+      res.status(401).json({ error: 'Incorrect admin password.' });
+      return;
+    }
+
+    const token = signToken({
+      sub: 'admin',
+      role: 'admin',
+      email: db.adminEmail,
+      name: db.adminName,
+    });
+    res.json({
+      token,
+      user: {
+        role: 'admin',
+        id: 'admin',
+        name: db.adminName,
+        email: db.adminEmail,
+      },
+    });
+  });
+
+  // --- Protected Admin API ---
+  app.get('/api/admin/dashboard', requireAdmin, (_req: AuthenticatedRequest, res: Response) => {
+    const db = loadDb();
+    res.json({
+      stats: buildAdminOverview(db),
+      orders: db.orders,
+      customers: db.customers.map(toPublicCustomer),
+      payments: db.payments,
+      services: db.services,
+      templates: db.templates,
+      automationLogs: db.automationLogs,
+      inquiries: db.inquiries,
+      automationConfig: getAutomationConfigStatus(),
+    });
+  });
+
+  app.patch('/api/admin/orders/:id', requireAdmin, async (req: AuthenticatedRequest, res: Response) => {
+    const parsed = updateOrderSchema.safeParse(req.body);
+    if (!parsed.success) {
+      res.status(400).json({ error: parsed.error.issues[0]?.message || 'Invalid order update.' });
+      return;
+    }
+    const db = loadDb();
+    const order = db.orders.find((o) => o.id === req.params.id);
+    if (!order) {
+      res.status(404).json({ error: 'Order not found.' });
+      return;
+    }
+
+    const input = parsed.data;
+    if (input.deliverableUrl !== undefined && !isValidHttpUrl(input.deliverableUrl)) {
+      res.status(400).json({ error: 'Deliverable URL must start with https:// or http://.' });
+      return;
+    }
+
+    const previousStatus = order.status;
+    const previousPaymentStatus = order.paymentStatus;
+    const wasApproved = Boolean(order.ownerApproved);
+
+    if (input.deliverableUrl !== undefined) {
+      order.deliverableUrl = input.deliverableUrl;
+    }
+
+    if (input.rejectionReason !== undefined) {
+      order.rejectionReason = input.rejectionReason;
+    }
+
+    if (typeof input.totalAmount === 'number' && input.totalAmount !== order.totalAmount) {
+      const prevAmt = order.totalAmount;
+      order.subtotal = input.totalAmount;
+      order.discount = 0;
+      order.totalAmount = Math.round(input.totalAmount * 100) / 100;
+      order.pricingMode = 'custom';
+      const pendingPayment = db.payments.find(
+        (p) => p.orderId === order.id && p.status === 'pending'
+      );
+      if (pendingPayment) {
+        pendingPayment.amount = order.totalAmount;
+        pendingPayment.currency = 'INR';
+      }
+      appendTimeline(
+        order,
+        'agency',
+        'PRGZ SOLVEY Owner',
+        `Order price updated from ${formatCurrency(prevAmt)} to ${formatCurrency(order.totalAmount)}.`
+      );
+    }
+
+    let ownerJustApproved = false;
+    if (input.approveOrder || input.ownerApproved === true || input.status === 'approved') {
+      if (!wasApproved) {
+        ownerJustApproved = true;
+        order.ownerApproved = true;
+        order.approvedAt = new Date().toISOString();
+        order.rejectionReason = undefined;
+        const pendingPayment = db.payments.find(
+          (p) => p.orderId === order.id && p.status === 'pending'
+        );
+        if (pendingPayment) {
+          pendingPayment.referenceCode = `INV-${order.orderNumber}`;
+          pendingPayment.notes = 'Owner approved — ready for customer payment.';
+        }
+        appendTimeline(
+          order,
+          'agency',
+          'PRGZ SOLVEY Owner',
+          `Owner approved order ${order.orderNumber} (${formatCurrency(order.totalAmount)}). Customer payment is now unlocked.`
+        );
+      }
+      if (order.status === 'awaiting_approval' && (!input.status || input.status === 'approved')) {
+        order.status = 'approved';
+        order.progress = STATUS_PROGRESS_MAP.approved;
+      }
+    } else if (input.ownerApproved === false) {
+      order.ownerApproved = false;
+      if (order.status === 'approved') {
+        order.status = 'awaiting_approval';
+        order.progress = STATUS_PROGRESS_MAP.awaiting_approval;
+      }
+    }
+
+    let paymentTransitionedToSucceeded = false;
+    if (input.paymentStatus && input.paymentStatus !== previousPaymentStatus) {
+      order.paymentStatus = input.paymentStatus;
+      if (input.paymentStatus === 'succeeded') {
+        paymentTransitionedToSucceeded = true;
+        order.ownerApproved = true;
+        if (!order.approvedAt) order.approvedAt = new Date().toISOString();
+        let payment = db.payments.find((p) => p.orderId === order.id && p.status === 'pending');
+        if (payment) {
+          payment.status = 'succeeded';
+          payment.currency = 'INR';
+          payment.referenceCode = `TXN-${Math.random().toString(36).slice(2, 8).toUpperCase()}`;
+          payment.notes = 'Marked paid by Owner.';
+        } else {
+          const receiptNumber = `RCP-${db.receiptSeq}`;
+          db.receiptSeq += 1;
+          payment = {
+            id: makeId('pay'),
+            receiptNumber,
+            orderId: order.id,
+            orderNumber: order.orderNumber,
+            customerId: order.customerId,
+            customerName: order.customerName,
+            customerEmail: order.customerEmail,
+            amount: order.totalAmount,
+            currency: 'INR',
+            method: order.paymentMethod,
+            status: 'succeeded',
+            referenceCode: `TXN-${Math.random().toString(36).slice(2, 8).toUpperCase()}`,
+            notes: 'Recorded by Owner.',
+            createdAt: new Date().toISOString(),
+          };
+          db.payments.unshift(payment);
+        }
+        appendTimeline(
+          order,
+          'system',
+          'PRGZ SOLVEY Billing',
+          `Payment marked Succeeded (${formatCurrency(order.totalAmount)}). Receipt ${payment.receiptNumber}.`
+        );
+      } else if (input.paymentStatus === 'refunded') {
+        const payment = db.payments.find((p) => p.orderId === order.id && p.status === 'succeeded');
+        if (payment) payment.status = 'refunded';
+        appendTimeline(order, 'agency', 'PRGZ SOLVEY Owner', 'Payment status updated to Refunded.');
+      }
+    }
+
+    if (input.status && input.status !== previousStatus && input.status !== order.status) {
+      order.status = input.status;
+      order.progress = STATUS_PROGRESS_MAP[input.status];
+      appendTimeline(
+        order,
+        'agency',
+        'PRGZ SOLVEY Owner',
+        `Order stage moved to ${ORDER_STATUS_LABELS[input.status]}.`
+      );
+      if (input.status === 'cancelled' && input.rejectionReason) {
+        appendTimeline(
+          order,
+          'agency',
+          'PRGZ SOLVEY Owner',
+          `Order declined: ${input.rejectionReason}`
+        );
+      }
+    }
+
+    if (input.note) {
+      appendTimeline(order, 'agency', 'PRGZ SOLVEY Team', input.note);
+    }
+
+    order.updatedAt = new Date().toISOString();
+    recalculateCustomerStats(db, order.customerId);
+
+    const triggeredLogs = [];
+    if (input.notifyCustomer) {
+      const events = getAutomationEventsForStatusChange(
+        previousStatus,
+        order.status,
+        paymentTransitionedToSucceeded
+      );
+      if (ownerJustApproved && !events.includes('order_approved')) {
+        events.push('order_approved');
+      }
+      for (const evt of events) {
+        const logs = await dispatchAutomationsForEvent(db, order, evt);
+        triggeredLogs.push(...logs);
+      }
+    }
+
+    saveDb(db);
+    broadcastEvent({
+      type: ownerJustApproved ? 'order:approved' : 'order:updated',
+      orderId: order.id,
+      orderNumber: order.orderNumber,
+      status: order.status,
+      summary: ownerJustApproved
+        ? `Order ${order.orderNumber} approved — payment unlocked.`
+        : `Order ${order.orderNumber} updated to ${ORDER_STATUS_LABELS[order.status]}.`,
+    });
+    res.json({ order, triggeredLogs });
+  });
+
+  app.post('/api/admin/orders/:id/notify', requireAdmin, async (req: AuthenticatedRequest, res: Response) => {
+    const schema = z.object({
+      event: z.enum(['order_confirmed', 'order_approved', 'payment_successful', 'order_ready']),
+      channels: z.array(z.enum(['whatsapp', 'email'])).min(1).max(2),
+    });
+    const parsed = schema.safeParse(req.body);
+    if (!parsed.success) {
+      res.status(400).json({ error: 'Select a valid event and channel.' });
+      return;
+    }
+    const db = loadDb();
+    const order = db.orders.find((o) => o.id === req.params.id);
+    if (!order) {
+      res.status(404).json({ error: 'Order not found.' });
+      return;
+    }
+    const logs = await dispatchAutomationsForEvent(
+      db,
+      order,
+      parsed.data.event as AutomationEvent,
+      { channels: parsed.data.channels as AutomationChannel[], ignoreOptIn: true }
+    );
+    appendTimeline(
+      order,
+      'system',
+      'PRGZ SOLVEY Automation',
+      `Manual ${parsed.data.event.replace('_', ' ')} dispatch triggered via ${parsed.data.channels.join(' & ')}.`
+    );
+    saveDb(db);
+    broadcastEvent({
+      type: 'automation:sent',
+      orderId: order.id,
+      orderNumber: order.orderNumber,
+      summary: `Notification dispatched for ${order.orderNumber}.`,
+    });
+    res.json({ order, logs });
+  });
+
+  app.patch('/api/admin/customers/:id', requireAdmin, (req: AuthenticatedRequest, res: Response) => {
+    const parsed = updateCustomerSchema.safeParse(req.body);
+    if (!parsed.success) {
+      res.status(400).json({ error: parsed.error.issues[0]?.message || 'Invalid customer update.' });
+      return;
+    }
+    const db = loadDb();
+    const customer = db.customers.find((c) => c.id === req.params.id);
+    if (!customer) {
+      res.status(404).json({ error: 'Customer not found.' });
+      return;
+    }
+    if (parsed.data.name !== undefined) customer.name = parsed.data.name;
+    if (parsed.data.phone !== undefined) customer.phone = parsed.data.phone;
+    if (parsed.data.company !== undefined) customer.company = parsed.data.company;
+    if (parsed.data.country !== undefined) customer.country = parsed.data.country;
+    if (parsed.data.notes !== undefined) customer.notes = parsed.data.notes;
+    saveDb(db);
+    res.json({ customer: toPublicCustomer(customer) });
+  });
+
+  app.post('/api/admin/services', requireAdmin, (req: AuthenticatedRequest, res: Response) => {
+    const parsed = servicePayloadSchema.safeParse(req.body);
+    if (!parsed.success) {
+      res.status(400).json({ error: parsed.error.issues[0]?.message || 'Invalid service package.' });
+      return;
+    }
+    const db = loadDb();
+    const service = {
+      id: makeId('srv'),
+      ...parsed.data,
+    };
+    db.services.push(service);
+    saveDb(db);
+    broadcastEvent({ type: 'services:updated', summary: 'Service catalog updated.' });
+    res.status(201).json({ service });
+  });
+
+  app.patch('/api/admin/services/:id', requireAdmin, (req: AuthenticatedRequest, res: Response) => {
+    const parsed = servicePayloadSchema.partial().safeParse(req.body);
+    if (!parsed.success) {
+      res.status(400).json({ error: parsed.error.issues[0]?.message || 'Invalid service update.' });
+      return;
+    }
+    const db = loadDb();
+    const service = db.services.find((s) => s.id === req.params.id);
+    if (!service) {
+      res.status(404).json({ error: 'Service package not found.' });
+      return;
+    }
+    Object.assign(service, parsed.data);
+    saveDb(db);
+    broadcastEvent({ type: 'services:updated', summary: 'Service catalog updated.' });
+    res.json({ service });
+  });
+
+  app.delete('/api/admin/services/:id', requireAdmin, (req: AuthenticatedRequest, res: Response) => {
+    const db = loadDb();
+    const idx = db.services.findIndex((s) => s.id === req.params.id);
+    if (idx === -1) {
+      res.status(404).json({ error: 'Service not found.' });
+      return;
+    }
+    db.services.splice(idx, 1);
+    saveDb(db);
+    broadcastEvent({ type: 'services:updated', summary: 'Service catalog updated.' });
+    res.json({ deleted: true });
+  });
+
+  app.patch('/api/admin/templates/:id', requireAdmin, (req: AuthenticatedRequest, res: Response) => {
+    const parsed = updateTemplateSchema.safeParse(req.body);
+    if (!parsed.success) {
+      res.status(400).json({ error: parsed.error.issues[0]?.message || 'Invalid template update.' });
+      return;
+    }
+    const db = loadDb();
+    const template = db.templates.find((t) => t.id === req.params.id);
+    if (!template) {
+      res.status(404).json({ error: 'Template not found.' });
+      return;
+    }
+    template.subject = parsed.data.subject;
+    template.body = parsed.data.body;
+    template.enabled = parsed.data.enabled;
+    template.updatedAt = new Date().toISOString();
+    saveDb(db);
+    res.json({ template });
+  });
+
+  app.patch('/api/admin/inquiries/:id', requireAdmin, (req: AuthenticatedRequest, res: Response) => {
+    const schema = z.object({
+      status: z.enum(['new', 'contacted', 'converted', 'archived']),
+    });
+    const parsed = schema.safeParse(req.body);
+    if (!parsed.success) {
+      res.status(400).json({ error: 'Invalid inquiry status.' });
+      return;
+    }
+    const db = loadDb();
+    const inquiry = db.inquiries.find((i) => i.id === req.params.id);
+    if (!inquiry) {
+      res.status(404).json({ error: 'Inquiry not found.' });
+      return;
+    }
+    inquiry.status = parsed.data.status;
+    saveDb(db);
+    res.json({ inquiry });
+  });
+
+  app.use('/api/*', (_req: Request, res: Response) => {
+    res.status(404).json({ error: 'API endpoint not found.' });
+  });
+
+  // --- Frontend Serving ---
+  const isProd = process.env.NODE_ENV === 'production';
+  if (!isProd) {
+    const vite = await createViteServer({
+      server: { middlewareMode: true },
+      appType: 'spa',
+    });
+    app.use(vite.middlewares);
+  } else {
+    const distDir = path.resolve(process.cwd(), 'dist');
+    app.use(express.static(distDir));
+    app.get('*', (_req: Request, res: Response) => {
+      const indexHtml = path.join(distDir, 'index.html');
+      if (fs.existsSync(indexHtml)) {
+        res.sendFile(indexHtml);
+      } else {
+        res.status(404).send('Build output not found.');
+      }
+    });
+  }
+
+  app.listen(PORT, '0.0.0.0', () => {
+    console.log(`PRGZ SOLVEY server running on http://localhost:${PORT}`);
+  });
+}
+
+startServer().catch((err) => {
+  console.error('Failed to start server:', err);
+  process.exit(1);
+});

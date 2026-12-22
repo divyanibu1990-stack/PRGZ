@@ -1,0 +1,250 @@
+import type {
+  AutomationEvent,
+  OrderRecord,
+  OrderStatus,
+  PaymentRecord,
+} from '../shared/types';
+
+export const ORDER_STAGE_ORDER: OrderStatus[] = [
+  'awaiting_approval',
+  'approved',
+  'paid',
+  'in_progress',
+  'review',
+  'ready',
+  'delivered',
+];
+
+export const ORDER_STATUS_LABELS: Record<OrderStatus, string> = {
+  awaiting_approval: 'Awaiting Approval',
+  approved: 'Approved · Pay Now',
+  confirmed: 'Order Confirmed',
+  paid: 'Payment Received',
+  in_progress: 'In Production',
+  review: 'Client Review',
+  ready: 'Order Ready',
+  delivered: 'Delivered',
+  cancelled: 'Cancelled',
+};
+
+export const STATUS_PROGRESS_MAP: Record<OrderStatus, number> = {
+  awaiting_approval: 12,
+  approved: 25,
+  confirmed: 20,
+  paid: 35,
+  in_progress: 58,
+  review: 78,
+  ready: 92,
+  delivered: 100,
+  cancelled: 0,
+};
+
+export function canCustomerPayOrder(
+  order: Pick<OrderRecord, 'ownerApproved' | 'status' | 'paymentStatus'>
+): boolean {
+  if (order.paymentStatus !== 'pending') return false;
+  if (order.status === 'cancelled' || order.status === 'awaiting_approval') return false;
+  return Boolean(order.ownerApproved);
+}
+
+export function calculateOrderTotals(
+  basePrice: number,
+  addOnPrices: number[],
+  discountAmount = 0
+): { subtotal: number; discount: number; totalAmount: number } {
+  const safeBase = Number.isFinite(basePrice) && basePrice > 0 ? basePrice : 0;
+  const addOnsSum = addOnPrices.reduce(
+    (sum, price) => sum + (Number.isFinite(price) && price > 0 ? price : 0),
+    0
+  );
+  const subtotal = Math.round((safeBase + addOnsSum) * 100) / 100;
+  const safeDiscount =
+    Number.isFinite(discountAmount) && discountAmount > 0
+      ? Math.min(subtotal, Math.round(discountAmount * 100) / 100)
+      : 0;
+  const totalAmount = Math.round((subtotal - safeDiscount) * 100) / 100;
+  return { subtotal, discount: safeDiscount, totalAmount };
+}
+
+export function normalizePhoneForWhatsApp(rawPhone: string): string {
+  const digits = rawPhone.replace(/[^\d]/g, '');
+  if (digits.length < 7) return '';
+  return digits.slice(0, 15);
+}
+
+export function buildWhatsAppLink(rawPhone: string, message: string): string {
+  const normalized = normalizePhoneForWhatsApp(rawPhone);
+  if (!normalized) return '';
+  return `https://wa.me/${normalized}?text=${encodeURIComponent(message)}`;
+}
+
+export function renderTemplateMessage(
+  template: string,
+  variables: Record<string, string | number>
+): string {
+  return template.replace(/\{\{\s*([a-zA-Z0-9_]+)\s*\}\}/g, (_match, key) => {
+    const val = variables[key];
+    return val === undefined || val === null ? '' : String(val);
+  });
+}
+
+export function getAutomationEventsForStatusChange(
+  previousStatus: OrderStatus | null,
+  nextStatus: OrderStatus,
+  paymentTransitionedToSucceeded: boolean
+): AutomationEvent[] {
+  const events: AutomationEvent[] = [];
+  if (previousStatus === null && (nextStatus === 'awaiting_approval' || nextStatus === 'confirmed')) {
+    events.push('order_confirmed');
+  }
+  if (previousStatus !== 'approved' && nextStatus === 'approved') {
+    events.push('order_approved');
+  }
+  if (paymentTransitionedToSucceeded) {
+    events.push('payment_successful');
+  }
+  if (nextStatus === 'ready' && previousStatus !== 'ready') {
+    events.push('order_ready');
+  }
+  return events;
+}
+
+export function resolveOrderPrice(
+  packagePrice: number,
+  addOnPrices: number[],
+  customAmount?: number | null
+): { subtotal: number; discount: number; totalAmount: number; pricingMode: 'fixed' | 'custom' } {
+  if (typeof customAmount === 'number' && Number.isFinite(customAmount) && customAmount >= 0) {
+    const rounded = Math.round(customAmount * 100) / 100;
+    return { subtotal: rounded, discount: 0, totalAmount: rounded, pricingMode: 'custom' };
+  }
+  const totals = calculateOrderTotals(packagePrice, addOnPrices);
+  return { ...totals, pricingMode: 'fixed' };
+}
+
+export function formatCurrency(amount: number, currency = 'INR'): string {
+  try {
+    return new Intl.NumberFormat('en-IN', {
+      style: 'currency',
+      currency,
+      maximumFractionDigits: amount % 1 === 0 ? 0 : 2,
+    }).format(amount);
+  } catch {
+    return `₹${amount.toLocaleString('en-IN')}`;
+  }
+}
+
+export function formatPackagePrice(amount: number): string {
+  if (amount <= 0) return 'Custom Price';
+  return formatCurrency(amount);
+}
+
+export function formatDateShort(isoDate: string): string {
+  const date = new Date(isoDate);
+  if (Number.isNaN(date.getTime())) return '—';
+  return date.toLocaleDateString('en-US', {
+    month: 'short',
+    day: 'numeric',
+    year: 'numeric',
+  });
+}
+
+export function formatDateTime(isoDate: string): string {
+  const date = new Date(isoDate);
+  if (Number.isNaN(date.getTime())) return '—';
+  return date.toLocaleString('en-US', {
+    month: 'short',
+    day: 'numeric',
+    hour: 'numeric',
+    minute: '2-digit',
+  });
+}
+
+export function isValidHttpUrl(value: string): boolean {
+  if (!value.trim()) return true;
+  try {
+    const parsed = new URL(value.trim());
+    return parsed.protocol === 'https:' || parsed.protocol === 'http:';
+  } catch {
+    return false;
+  }
+}
+
+export function sanitizeCsvCell(value: unknown): string {
+  const str = String(value ?? '');
+  const trimmed = str.replace(/\r?\n/g, ' ');
+  const neutralized = /^[=+\-@\t\r]/.test(trimmed) ? `'${trimmed}` : trimmed;
+  return `"${neutralized.replace(/"/g, '""')}"`;
+}
+
+export function buildCsvDocument(headers: string[], rows: unknown[][]): string {
+  const headerLine = headers.map(sanitizeCsvCell).join(',');
+  const dataLines = rows.map((row) => row.map(sanitizeCsvCell).join(','));
+  return [headerLine, ...dataLines].join('\n');
+}
+
+export function computeOrderStatsSummary(
+  orders: OrderRecord[],
+  payments: PaymentRecord[]
+): {
+  totalRevenue: number;
+  pendingRevenue: number;
+  activeCount: number;
+  readyCount: number;
+  deliveredCount: number;
+} {
+  const totalRevenue = payments
+    .filter((p) => p.status === 'succeeded')
+    .reduce((sum, p) => sum + p.amount, 0);
+
+  const pendingRevenue = orders
+    .filter((o) => o.paymentStatus === 'pending' && o.status !== 'cancelled')
+    .reduce((sum, o) => sum + o.totalAmount, 0);
+
+  const activeCount = orders.filter(
+    (o) =>
+      o.status === 'awaiting_approval' ||
+      o.status === 'approved' ||
+      o.status === 'confirmed' ||
+      o.status === 'paid' ||
+      o.status === 'in_progress' ||
+      o.status === 'review'
+  ).length;
+  const readyCount = orders.filter((o) => o.status === 'ready').length;
+  const deliveredCount = orders.filter((o) => o.status === 'delivered').length;
+
+  return {
+    totalRevenue: Math.round(totalRevenue * 100) / 100,
+    pendingRevenue: Math.round(pendingRevenue * 100) / 100,
+    activeCount,
+    readyCount,
+    deliveredCount,
+  };
+}
+
+export const AGENCY_ADD_ONS = [
+  {
+    id: 'addon-priority',
+    name: 'Priority 7-Day Sprint',
+    price: 12000,
+    description: 'Dedicated daily engineering milestones with accelerated QA handoff.',
+  },
+  {
+    id: 'addon-automation',
+    name: 'WhatsApp & Email Workflow Pack',
+    price: 9500,
+    description: 'Automated order confirmation, payment receipt, and delivery notifications wired to your backend.',
+  },
+  {
+    id: 'addon-seo',
+    name: 'Technical SEO & Analytics Setup',
+    price: 6500,
+    description: 'Structured metadata, sitemap, social share cards, and conversion funnel tracking.',
+  },
+  {
+    id: 'addon-care',
+    name: '60-Day Post-Launch Care',
+    price: 8000,
+    description: 'Bug fixes, dependency updates, and deployment support for two months after launch.',
+  },
+];

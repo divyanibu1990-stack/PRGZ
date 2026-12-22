@@ -1,0 +1,6 @@
+{
+  "name": "PRGZ SOLVEY",
+  "description": "Full-stack freelancing agency platform with service booking, payment tracking, customer dashboard, admin analytics console, and automated WhatsApp & Email order notifications.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}
