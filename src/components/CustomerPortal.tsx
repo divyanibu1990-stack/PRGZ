@@ -4,6 +4,7 @@ import {
   Clock,
   CreditCard,
   ExternalLink,
+  KeyRound,
   Lock,
   LogOut,
   Mail,
@@ -32,7 +33,7 @@ import {
   ORDER_STATUS_LABELS,
   validateUsername,
 } from '../utils/agencyLogic';
-import { apiFetch, setAuthToken } from '../utils/api';
+import { ApiError, apiFetch, setAuthToken } from '../utils/api';
 import { useRealtimeEvents } from '../hooks/useRealtimeEvents';
 import { OrderStatusText, PaymentStatusText } from './StatusText';
 
@@ -82,6 +83,11 @@ export function CustomerPortal({
   const [statusNotice, setStatusNotice] = useState('');
   const [newMessage, setNewMessage] = useState('');
   const [receiptModal, setReceiptModal] = useState<PaymentRecord | null>(null);
+  const [changePwForm, setChangePwForm] = useState({
+    currentPassword: '',
+    newPassword: '',
+    confirmPassword: '',
+  });
 
   const ordersRef = useRef<OrderRecord[]>([]);
   useEffect(() => {
@@ -112,6 +118,26 @@ export function CustomerPortal({
           : data.orders[0]?.id || null
       );
     } catch (err) {
+      if (err instanceof ApiError && err.status === 401) {
+        setAuthToken(null);
+        onAuthChange(null);
+        setCustomer(null);
+        setOrders([]);
+        setPayments([]);
+        setLogs([]);
+        setError('Your session has expired. Please sign in again.');
+        return;
+      }
+      if (
+        err instanceof ApiError &&
+        err.status === 403 &&
+        err.data?.mustChangePassword &&
+        currentUser?.role === 'customer'
+      ) {
+        onAuthChange({ ...currentUser, mustChangePassword: true });
+        setError('');
+        return;
+      }
       setError(err instanceof Error ? err.message : 'Unable to load portal data.');
     } finally {
       setBusy(false);
@@ -175,14 +201,19 @@ export function CustomerPortal({
     [currentUser?.role, lookupMode, activeOrder?.id, activeOrder?.orderNumber, activeOrder?.customerEmail]
   );
 
+  const requiresPasswordChange =
+    currentUser?.role === 'customer' && Boolean(currentUser.mustChangePassword);
+
   const { connected: liveConnected } = useRealtimeEvents(
     handleRealtimeEvent,
-    currentUser?.role === 'customer' || lookupMode
+    (currentUser?.role === 'customer' && !requiresPasswordChange) || lookupMode
   );
 
   useEffect(() => {
     if (currentUser?.role === 'customer') {
-      loadCustomerDashboard();
+      if (!currentUser.mustChangePassword) {
+        loadCustomerDashboard();
+      }
     } else if (initialLookup?.orderNumber && initialLookup?.email && !currentUser) {
       setAuthTab('lookup');
       setLookupOrderNumber(initialLookup.orderNumber);
@@ -190,7 +221,7 @@ export function CustomerPortal({
       runOrderLookup(initialLookup.orderNumber, initialLookup.email);
     }
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [currentUser?.id, initialLookup?.orderNumber, initialLookup?.email]);
+  }, [currentUser?.id, currentUser?.mustChangePassword, initialLookup?.orderNumber, initialLookup?.email]);
 
   async function handleLookupSubmit(e: FormEvent) {
     e.preventDefault();
@@ -215,9 +246,59 @@ export function CustomerPortal({
       );
       setAuthToken(res.token);
       setLoginPassword('');
+      if (res.user.mustChangePassword) {
+        setChangePwForm({ currentPassword: '', newPassword: '', confirmPassword: '' });
+      }
       onAuthChange(res.user);
     } catch (err) {
       setError(err instanceof Error ? err.message : 'Sign in failed.');
+    } finally {
+      setBusy(false);
+    }
+  }
+
+  async function handleChangePassword(e: FormEvent) {
+    e.preventDefault();
+    setError('');
+    setStatusNotice('');
+    if (!changePwForm.currentPassword) {
+      setError('Enter your temporary password.');
+      return;
+    }
+    if (changePwForm.newPassword.length < 6) {
+      setError('New password must be at least 6 characters.');
+      return;
+    }
+    if (changePwForm.newPassword !== changePwForm.confirmPassword) {
+      setError('New passwords do not match.');
+      return;
+    }
+    if (changePwForm.newPassword === changePwForm.currentPassword) {
+      setError('Choose a new password that differs from your temporary password.');
+      return;
+    }
+    setBusy(true);
+    try {
+      const res = await apiFetch<{ token: string; user: AuthUser }>(
+        '/api/auth/change-password',
+        {
+          method: 'POST',
+          body: JSON.stringify({
+            currentPassword: changePwForm.currentPassword,
+            newPassword: changePwForm.newPassword,
+          }),
+        }
+      );
+      setAuthToken(res.token);
+      setChangePwForm({ currentPassword: '', newPassword: '', confirmPassword: '' });
+      setStatusNotice('Your new password has been saved.');
+      onAuthChange(res.user);
+    } catch (err) {
+      if (err instanceof ApiError && err.status === 401 && err.message.toLowerCase().includes('session')) {
+        setAuthToken(null);
+        onAuthChange(null);
+      }
+      setError(err instanceof Error ? err.message : 'Could not update password.');
     } finally {
       setBusy(false);
     }
@@ -382,10 +463,11 @@ export function CustomerPortal({
     setStatusNotice('');
     setError('');
     setLoginPassword('');
+    setChangePwForm({ currentPassword: '', newPassword: '', confirmPassword: '' });
     setRegForm((prev) => ({ ...prev, password: '', confirmPassword: '' }));
   }
 
-  const showDashboard = currentUser?.role === 'customer' || lookupMode;
+  const showDashboard = (currentUser?.role === 'customer' && !requiresPasswordChange) || lookupMode;
 
   return (
     <main className="min-h-[calc(100vh-4rem)] bg-[#06070b] py-10 px-5 sm:px-8">
@@ -397,7 +479,9 @@ export function CustomerPortal({
               {showDashboard && liveConnected ? ' · Live Sync Active' : ''}
             </p>
             <h1 className="mt-1 text-2xl sm:text-3xl font-bold text-[#f4f6fb]">
-              {showDashboard
+              {requiresPasswordChange
+                ? 'Set your new password'
+                : showDashboard
                 ? customer
                   ? `Welcome back, ${customer.name}`
                   : `Guest Order ${activeOrder?.orderNumber || 'Tracking'}`
@@ -421,7 +505,7 @@ export function CustomerPortal({
             >
               New Order
             </button>
-            {showDashboard && (
+            {(showDashboard || requiresPasswordChange) && (
               <button
                 type="button"
                 onClick={handleSignOut}
@@ -434,7 +518,105 @@ export function CustomerPortal({
           </div>
         </div>
 
-        {!showDashboard ? (
+        {requiresPasswordChange ? (
+          <div className="mt-10 mx-auto max-w-md rounded-2xl border border-[#fbbf24]/35 bg-[#0e121c] p-6 sm:p-8">
+            <div className="flex items-center gap-2.5 mb-3">
+              <span className="flex h-9 w-9 items-center justify-center rounded-lg bg-[#fbbf24]/15 text-[#fde68a]">
+                <KeyRound className="w-4 h-4" />
+              </span>
+              <div>
+                <h2 className="text-base font-semibold text-[#f4f6fb]">
+                  Password Change Required
+                </h2>
+                <p className="text-xs text-[#98a2b8]">
+                  {currentUser?.username ? `@${currentUser.username} · ` : ''}
+                  {currentUser?.email}
+                </p>
+              </div>
+            </div>
+            <p className="text-xs leading-relaxed text-[#d8def0] mb-5">
+              You signed in with a temporary password issued by the owner. Please choose your own
+              new password before accessing your orders, receipts, and messages.
+            </p>
+            <form onSubmit={handleChangePassword} className="space-y-4">
+              <div>
+                <label
+                  htmlFor="chg-current-pw"
+                  className="block text-xs font-medium text-[#98a2b8] mb-1.5"
+                >
+                  Temporary Password
+                </label>
+                <input
+                  id="chg-current-pw"
+                  type="password"
+                  autoComplete="current-password"
+                  required
+                  value={changePwForm.currentPassword}
+                  onChange={(e) =>
+                    setChangePwForm((prev) => ({ ...prev, currentPassword: e.target.value }))
+                  }
+                  placeholder="Enter temporary password"
+                  className="w-full rounded-lg border border-[rgba(148,163,184,0.2)] bg-[#070910] px-3.5 py-2.5 text-sm text-[#f4f6fb] focus:border-[#7c3aed] focus:outline-none"
+                />
+              </div>
+              <div>
+                <label
+                  htmlFor="chg-new-pw"
+                  className="block text-xs font-medium text-[#98a2b8] mb-1.5"
+                >
+                  New Password
+                </label>
+                <input
+                  id="chg-new-pw"
+                  type="password"
+                  autoComplete="new-password"
+                  required
+                  minLength={6}
+                  value={changePwForm.newPassword}
+                  onChange={(e) =>
+                    setChangePwForm((prev) => ({ ...prev, newPassword: e.target.value }))
+                  }
+                  placeholder="Minimum 6 characters"
+                  className="w-full rounded-lg border border-[rgba(148,163,184,0.2)] bg-[#070910] px-3.5 py-2.5 text-sm text-[#f4f6fb] focus:border-[#7c3aed] focus:outline-none"
+                />
+              </div>
+              <div>
+                <label
+                  htmlFor="chg-confirm-pw"
+                  className="block text-xs font-medium text-[#98a2b8] mb-1.5"
+                >
+                  Confirm New Password
+                </label>
+                <input
+                  id="chg-confirm-pw"
+                  type="password"
+                  autoComplete="new-password"
+                  required
+                  minLength={6}
+                  value={changePwForm.confirmPassword}
+                  onChange={(e) =>
+                    setChangePwForm((prev) => ({ ...prev, confirmPassword: e.target.value }))
+                  }
+                  placeholder="Re-enter new password"
+                  className="w-full rounded-lg border border-[rgba(148,163,184,0.2)] bg-[#070910] px-3.5 py-2.5 text-sm text-[#f4f6fb] focus:border-[#7c3aed] focus:outline-none"
+                />
+              </div>
+              {error && (
+                <p className="text-xs text-[#f87171]" role="alert">
+                  {error}
+                </p>
+              )}
+              <button
+                type="submit"
+                disabled={busy}
+                className="brand-accent-gradient inline-flex w-full items-center justify-center gap-2 rounded-lg px-4 py-2.5 text-sm font-semibold text-white cursor-pointer disabled:opacity-60"
+              >
+                <Lock className="w-4 h-4" />
+                {busy ? 'Saving Password…' : 'Save New Password'}
+              </button>
+            </form>
+          </div>
+        ) : !showDashboard ? (
           <div className="mt-10 grid grid-cols-1 lg:grid-cols-12 gap-10">
             <div className="lg:col-span-6 rounded-2xl border border-[rgba(148,163,184,0.16)] bg-[#0e121c] p-6 sm:p-8">
               {currentUser?.role === 'admin' && (

@@ -15,6 +15,7 @@ export interface TokenPayload {
   email: string;
   name: string;
   username?: string;
+  tv?: number;
   exp: number;
 }
 
@@ -29,6 +30,33 @@ function pruneRevokedTokens(): void {
 
 export interface AuthenticatedRequest extends Request {
   user?: TokenPayload;
+}
+
+const TEMP_UPPER = 'ABCDEFGHJKLMNPQRSTUVWXYZ';
+const TEMP_LOWER = 'abcdefghijkmnopqrstuvwxyz';
+const TEMP_DIGITS = '23456789';
+const TEMP_SYMBOLS = '!@#$%&*-_';
+const TEMP_ALL = TEMP_UPPER + TEMP_LOWER + TEMP_DIGITS + TEMP_SYMBOLS;
+
+export function generateStrongTemporaryPassword(length = 16): string {
+  const safeLength = Math.max(12, Math.min(32, Math.floor(length)));
+  const chars: string[] = [
+    TEMP_UPPER[crypto.randomInt(TEMP_UPPER.length)],
+    TEMP_LOWER[crypto.randomInt(TEMP_LOWER.length)],
+    TEMP_DIGITS[crypto.randomInt(TEMP_DIGITS.length)],
+    TEMP_SYMBOLS[crypto.randomInt(TEMP_SYMBOLS.length)],
+  ];
+  while (chars.length < safeLength) {
+    chars.push(TEMP_ALL[crypto.randomInt(TEMP_ALL.length)]);
+  }
+  // Fisher-Yates shuffle with CSPRNG
+  for (let i = chars.length - 1; i > 0; i -= 1) {
+    const j = crypto.randomInt(i + 1);
+    const tmp = chars[i];
+    chars[i] = chars[j];
+    chars[j] = tmp;
+  }
+  return chars.join('');
 }
 
 export function hashPassword(plain: string): string {

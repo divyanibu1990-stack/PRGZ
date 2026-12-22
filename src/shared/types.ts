@@ -54,6 +54,7 @@ export interface CustomerRecord {
   totalOrders: number;
   totalSpent: number;
   hasAccount: boolean;
+  mustChangePassword?: boolean;
   createdAt: string;
   lastActiveAt: string;
 }
@@ -180,6 +181,7 @@ export interface AuthUser {
   username?: string;
   phone?: string;
   company?: string;
+  mustChangePassword?: boolean;
 }
 
 export interface RealtimeEventPayload {

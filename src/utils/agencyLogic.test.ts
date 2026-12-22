@@ -18,6 +18,7 @@ import {
   sanitizeCsvCell,
   validateUsername,
 } from './agencyLogic';
+import { generateStrongTemporaryPassword } from '../../server/auth';
 
 test('resolveOrderPrice honors custom price overrides and defaults to fixed INR total', () => {
   assert.deepEqual(resolveOrderPrice(95000, [12000], undefined), {
@@ -220,6 +221,21 @@ test('evaluateGuestOrderClaim verifies exact order+email, links all unclaimed or
   });
   assert.equal(alreadyClaimed.kind, 'reject');
   assert.equal(alreadyClaimed.status, 409);
+});
+
+test('generateStrongTemporaryPassword returns unique strong random passwords with all character classes', () => {
+  const sample = new Set<string>();
+  for (let i = 0; i < 20; i += 1) {
+    const pw = generateStrongTemporaryPassword(16);
+    assert.equal(pw.length, 16);
+    assert.match(pw, /[A-Z]/);
+    assert.match(pw, /[a-z]/);
+    assert.match(pw, /[2-9]/);
+    assert.match(pw, /[!@#$%&*\-_]/);
+    sample.add(pw);
+  }
+  assert.equal(sample.size, 20);
+  assert.equal(generateStrongTemporaryPassword(8).length, 12);
 });
 
 

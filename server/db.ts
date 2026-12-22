@@ -14,6 +14,7 @@ import { buildWhatsAppLink } from '../src/utils/agencyLogic';
 
 export interface StoredCustomer extends CustomerRecord {
   passwordHash?: string;
+  tokenVersion?: number;
 }
 
 export interface DatabaseSchema {
@@ -929,8 +930,13 @@ export function saveDb(db: DatabaseSchema): void {
 }
 
 export function toPublicCustomer(c: StoredCustomer): CustomerRecord {
-  const { passwordHash: _removed, ...rest } = c;
-  return { ...rest, hasAccount: Boolean(c.passwordHash) };
+  const { passwordHash, tokenVersion: _tv, ...rest } = c;
+  const hasAccount = Boolean(passwordHash);
+  return {
+    ...rest,
+    hasAccount,
+    mustChangePassword: Boolean(hasAccount && c.mustChangePassword),
+  };
 }
 
 export function recalculateCustomerStats(db: DatabaseSchema, customerId: string): void {

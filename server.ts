@@ -28,6 +28,7 @@ import {
 } from './src/utils/agencyLogic';
 import {
   extractBearerToken,
+  generateStrongTemporaryPassword,
   hashPassword,
   optionalAuth,
   requireAdmin,
@@ -37,6 +38,7 @@ import {
   signToken,
   verifyPassword,
   type AuthenticatedRequest,
+  type TokenPayload,
 } from './server/auth';
 import {
   loadDb,
@@ -44,6 +46,7 @@ import {
   recalculateCustomerStats,
   saveDb,
   toPublicCustomer,
+  type StoredCustomer,
 } from './server/db';
 import {
   dispatchAutomationsForEvent,
@@ -76,6 +79,11 @@ const loginSchema = z
 
 const adminPasswordSchema = z.object({
   password: z.string().min(6, 'Password must be at least 6 characters.').max(120),
+});
+
+const changePasswordSchema = z.object({
+  currentPassword: z.string().min(1, 'Enter your current or temporary password.').max(120),
+  newPassword: z.string().min(6, 'New password must be at least 6 characters.').max(120),
 });
 
 const createOrderSchema = z.object({
@@ -283,6 +291,35 @@ function appendTimeline(
   order.updatedAt = new Date().toISOString();
 }
 
+function setNoStoreHeaders(res: Response): void {
+  res.setHeader('Cache-Control', 'no-store, no-cache, must-revalidate, private');
+  res.setHeader('Pragma', 'no-cache');
+}
+
+function assertValidCustomerSession(
+  db: ReturnType<typeof loadDb>,
+  user: TokenPayload
+): StoredCustomer | null {
+  if (user.role !== 'customer') return null;
+  const customer = db.customers.find((c) => c.id === user.sub);
+  if (!customer || !customer.passwordHash) return null;
+  if ((user.tv ?? 0) !== (customer.tokenVersion ?? 0)) return null;
+  return customer;
+}
+
+function toAuthCustomerUser(customer: StoredCustomer) {
+  return {
+    role: 'customer' as const,
+    id: customer.id,
+    name: customer.name,
+    email: customer.email,
+    username: customer.username,
+    phone: customer.phone,
+    company: customer.company,
+    mustChangePassword: Boolean(customer.passwordHash && customer.mustChangePassword),
+  };
+}
+
 async function startServer() {
   const app = express();
   app.disable('x-powered-by');
@@ -407,15 +444,20 @@ async function startServer() {
     const settleNow = false;
 
     const emailNormalized = input.customerEmail.toLowerCase();
-    let customer =
-      req.user?.role === 'customer'
-        ? db.customers.find((c) => c.id === req.user!.sub)
-        : undefined;
+    let customer: StoredCustomer | undefined;
     let issuedToken: string | undefined;
 
     if (req.user?.role === 'customer') {
+      customer = assertValidCustomerSession(db, req.user) || undefined;
       if (!customer) {
-        res.status(401).json({ error: 'Your customer account could not be found. Please sign in again.' });
+        res.status(401).json({ error: 'Your session has expired. Please sign in again.' });
+        return;
+      }
+      if (customer.mustChangePassword) {
+        res.status(403).json({
+          error: 'Please change your temporary password before placing orders.',
+          mustChangePassword: true,
+        });
         return;
       }
       customer.lastActiveAt = new Date().toISOString();
@@ -470,7 +512,9 @@ async function startServer() {
           totalOrders: 0,
           totalSpent: 0,
           hasAccount: true,
+          mustChangePassword: false,
           passwordHash: hashPassword(input.accountPassword),
+          tokenVersion: 0,
           createdAt: new Date().toISOString(),
           lastActiveAt: new Date().toISOString(),
         };
@@ -481,6 +525,7 @@ async function startServer() {
           email: customer.email,
           name: customer.name,
           username: customer.username,
+          tv: 0,
         });
       } else if (existingByEmail) {
         customer = existingByEmail;
@@ -587,17 +632,7 @@ async function startServer() {
       payment,
       automationLogs,
       token: issuedToken,
-      user: issuedToken
-        ? {
-            role: 'customer',
-            id: customer.id,
-            name: customer.name,
-            email: customer.email,
-            username: customer.username,
-            phone: customer.phone,
-            company: customer.company,
-          }
-        : undefined,
+      user: issuedToken ? toAuthCustomerUser(customer) : undefined,
     });
   });
 
@@ -619,7 +654,19 @@ async function startServer() {
     const isAccountOrder = Boolean(orderOwner?.passwordHash);
 
     if (req.user?.role === 'customer') {
-      if (req.user.sub !== order.customerId) {
+      const sessionCustomer = assertValidCustomerSession(db, req.user);
+      if (!sessionCustomer) {
+        res.status(401).json({ error: 'Your session has expired. Please sign in again.' });
+        return;
+      }
+      if (sessionCustomer.mustChangePassword) {
+        res.status(403).json({
+          error: 'Please change your temporary password before making a payment.',
+          mustChangePassword: true,
+        });
+        return;
+      }
+      if (sessionCustomer.id !== order.customerId) {
         res.status(403).json({ error: 'You can only pay for your own orders.' });
         return;
       }
@@ -810,6 +857,8 @@ async function startServer() {
       if (parsed.data.country) customer.country = parsed.data.country;
       customer.passwordHash = passwordHash;
       customer.hasAccount = true;
+      customer.mustChangePassword = false;
+      customer.tokenVersion = (customer.tokenVersion ?? 0) + 1;
       customer.lastActiveAt = now;
     } else {
       customer = {
@@ -824,7 +873,9 @@ async function startServer() {
         totalOrders: 0,
         totalSpent: 0,
         hasAccount: true,
+        mustChangePassword: false,
         passwordHash,
+        tokenVersion: 0,
         createdAt: now,
         lastActiveAt: now,
       };
@@ -878,29 +929,24 @@ async function startServer() {
 
     saveDb(db);
 
+    setNoStoreHeaders(res);
     const token = signToken({
       sub: customer.id,
       role: 'customer',
       email: customer.email,
       name: customer.name,
       username: customer.username,
+      tv: customer.tokenVersion ?? 0,
     });
     res.status(201).json({
       token,
       linkedOrdersCount,
-      user: {
-        role: 'customer',
-        id: customer.id,
-        name: customer.name,
-        email: customer.email,
-        username: customer.username,
-        phone: customer.phone,
-        company: customer.company,
-      },
+      user: toAuthCustomerUser(customer),
     });
   });
 
   app.post('/api/auth/login', (req: Request, res: Response) => {
+    setNoStoreHeaders(res);
     const parsed = loginSchema.safeParse(req.body);
     if (!parsed.success) {
       res.status(400).json({ error: parsed.error.issues[0]?.message || 'Enter your username or email and password.' });
@@ -929,18 +975,59 @@ async function startServer() {
       email: customer.email,
       name: customer.name,
       username: customer.username,
+      tv: customer.tokenVersion ?? 0,
     });
     res.json({
       token,
-      user: {
-        role: 'customer',
-        id: customer.id,
-        name: customer.name,
-        email: customer.email,
-        username: customer.username,
-        phone: customer.phone,
-        company: customer.company,
-      },
+      user: toAuthCustomerUser(customer),
+    });
+  });
+
+  app.post('/api/auth/change-password', requireAuth, (req: AuthenticatedRequest, res: Response) => {
+    setNoStoreHeaders(res);
+    if (req.user?.role !== 'customer') {
+      res.status(403).json({ error: 'Customer account required.' });
+      return;
+    }
+    const parsed = changePasswordSchema.safeParse(req.body);
+    if (!parsed.success) {
+      res.status(400).json({ error: parsed.error.issues[0]?.message || 'Invalid password change request.' });
+      return;
+    }
+    const db = loadDb();
+    const customer = assertValidCustomerSession(db, req.user);
+    if (!customer || !customer.passwordHash) {
+      res.status(401).json({ error: 'Session expired. Please sign in again.' });
+      return;
+    }
+    if (!verifyPassword(parsed.data.currentPassword, customer.passwordHash)) {
+      res.status(401).json({ error: 'Current password is incorrect.' });
+      return;
+    }
+    if (parsed.data.newPassword === parsed.data.currentPassword) {
+      res.status(400).json({ error: 'Choose a new password that differs from your current password.' });
+      return;
+    }
+    customer.passwordHash = hashPassword(parsed.data.newPassword);
+    customer.mustChangePassword = false;
+    customer.tokenVersion = (customer.tokenVersion ?? 0) + 1;
+    customer.lastActiveAt = new Date().toISOString();
+    saveDb(db);
+
+    const currentToken = extractBearerToken(req);
+    if (currentToken) revokeToken(currentToken);
+
+    const nextToken = signToken({
+      sub: customer.id,
+      role: 'customer',
+      email: customer.email,
+      name: customer.name,
+      username: customer.username,
+      tv: customer.tokenVersion,
+    });
+    res.json({
+      token: nextToken,
+      user: toAuthCustomerUser(customer),
     });
   });
 
@@ -953,6 +1040,7 @@ async function startServer() {
   });
 
   app.get('/api/auth/me', requireAuth, (req: AuthenticatedRequest, res: Response) => {
+    setNoStoreHeaders(res);
     const user = req.user!;
     if (user.role === 'admin') {
       const db = loadDb();
@@ -967,21 +1055,13 @@ async function startServer() {
       return;
     }
     const db = loadDb();
-    const customer = db.customers.find((c) => c.id === user.sub);
+    const customer = assertValidCustomerSession(db, user);
     if (!customer) {
-      res.status(404).json({ error: 'Account not found.' });
+      res.status(401).json({ error: 'Session expired. Please sign in again.' });
       return;
     }
     res.json({
-      user: {
-        role: 'customer',
-        id: customer.id,
-        name: customer.name,
-        email: customer.email,
-        username: customer.username,
-        phone: customer.phone,
-        company: customer.company,
-      },
+      user: toAuthCustomerUser(customer),
     });
   });
 
@@ -992,9 +1072,16 @@ async function startServer() {
       return;
     }
     const db = loadDb();
-    const customer = db.customers.find((c) => c.id === req.user!.sub);
+    const customer = assertValidCustomerSession(db, req.user);
     if (!customer) {
-      res.status(404).json({ error: 'Customer profile not found.' });
+      res.status(401).json({ error: 'Session expired. Please sign in again.' });
+      return;
+    }
+    if (customer.mustChangePassword) {
+      res.status(403).json({
+        error: 'Please change your temporary password before continuing.',
+        mustChangePassword: true,
+      });
       return;
     }
     const orders = db.orders.filter((o) => o.customerId === customer.id);
@@ -1013,14 +1100,26 @@ async function startServer() {
       res.status(403).json({ error: 'Customer account required.' });
       return;
     }
+    const db = loadDb();
+    const customer = assertValidCustomerSession(db, req.user);
+    if (!customer) {
+      res.status(401).json({ error: 'Session expired. Please sign in again.' });
+      return;
+    }
+    if (customer.mustChangePassword) {
+      res.status(403).json({
+        error: 'Please change your temporary password before continuing.',
+        mustChangePassword: true,
+      });
+      return;
+    }
     const message = typeof req.body?.message === 'string' ? req.body.message.trim() : '';
     if (message.length < 2 || message.length > 800) {
       res.status(400).json({ error: 'Message must be between 2 and 800 characters.' });
       return;
     }
-    const db = loadDb();
     const order = db.orders.find((o) => o.id === req.params.id);
-    if (!order || order.customerId !== req.user.sub) {
+    if (!order || order.customerId !== customer.id) {
       res.status(404).json({ error: 'Order not found.' });
       return;
     }
@@ -1041,8 +1140,20 @@ async function startServer() {
       return;
     }
     const db = loadDb();
+    const customer = assertValidCustomerSession(db, req.user);
+    if (!customer) {
+      res.status(401).json({ error: 'Session expired. Please sign in again.' });
+      return;
+    }
+    if (customer.mustChangePassword) {
+      res.status(403).json({
+        error: 'Please change your temporary password before continuing.',
+        mustChangePassword: true,
+      });
+      return;
+    }
     const order = db.orders.find((o) => o.id === req.params.id);
-    if (!order || order.customerId !== req.user.sub) {
+    if (!order || order.customerId !== customer.id) {
       res.status(404).json({ error: 'Order not found.' });
       return;
     }
@@ -1420,6 +1531,66 @@ async function startServer() {
     saveDb(db);
     res.json({ customer: toPublicCustomer(customer) });
   });
+
+  app.post(
+    '/api/admin/customers/:id/reset-password',
+    requireAdmin,
+    (req: AuthenticatedRequest, res: Response) => {
+      setNoStoreHeaders(res);
+      const db = loadDb();
+      const customer = db.customers.find((c) => c.id === req.params.id);
+      if (!customer) {
+        res.status(404).json({ error: 'Customer not found.' });
+        return;
+      }
+      if (!customer.passwordHash) {
+        res.status(400).json({
+          error: 'This customer is a guest profile with no login credentials to reset.',
+        });
+        return;
+      }
+      const temporaryPassword = generateStrongTemporaryPassword(16);
+      customer.passwordHash = hashPassword(temporaryPassword);
+      customer.hasAccount = true;
+      customer.mustChangePassword = true;
+      customer.tokenVersion = (customer.tokenVersion ?? 0) + 1;
+      saveDb(db);
+      res.json({
+        temporaryPassword,
+        customer: toPublicCustomer(customer),
+      });
+    }
+  );
+
+  app.delete(
+    '/api/admin/customers/:id/login',
+    requireAdmin,
+    (req: AuthenticatedRequest, res: Response) => {
+      setNoStoreHeaders(res);
+      const db = loadDb();
+      const customer = db.customers.find((c) => c.id === req.params.id);
+      if (!customer) {
+        res.status(404).json({ error: 'Customer not found.' });
+        return;
+      }
+      if (!customer.passwordHash) {
+        res.status(400).json({
+          error: 'This customer does not have an active login to remove.',
+        });
+        return;
+      }
+      // Remove only login credentials and invalidate active sessions; preserve CRM profile and all order/payment/message records.
+      delete customer.passwordHash;
+      delete customer.username;
+      customer.hasAccount = false;
+      customer.mustChangePassword = false;
+      customer.tokenVersion = (customer.tokenVersion ?? 0) + 1;
+      saveDb(db);
+      res.json({
+        customer: toPublicCustomer(customer),
+      });
+    }
+  );
 
   app.post('/api/admin/services', requireAdmin, (req: AuthenticatedRequest, res: Response) => {
     const parsed = servicePayloadSchema.safeParse(req.body);

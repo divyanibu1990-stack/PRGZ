@@ -9,6 +9,18 @@ export function getAuthToken(): string | null {
   return authToken;
 }
 
+export class ApiError extends Error {
+  status: number;
+  data: Record<string, unknown> | null;
+
+  constructor(message: string, status: number, data: Record<string, unknown> | null = null) {
+    super(message);
+    this.name = 'ApiError';
+    this.status = status;
+    this.data = data;
+  }
+}
+
 export async function apiFetch<T>(
   path: string,
   options: RequestInit = {}
@@ -34,7 +46,7 @@ export async function apiFetch<T>(
     const message =
       (data && typeof data.error === 'string' && data.error) ||
       `Request failed (${res.status})`;
-    throw new Error(message);
+    throw new ApiError(message, res.status, data);
   }
 
   return data as T;

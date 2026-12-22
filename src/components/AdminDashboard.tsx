@@ -17,6 +17,7 @@ import {
   CreditCard,
   Download,
   Inbox,
+  KeyRound,
   Layers,
   LogOut,
   MessageSquare,
@@ -24,6 +25,7 @@ import {
   RefreshCw,
   Search,
   Trash2,
+  UserX,
   Users,
   X,
 } from 'lucide-react';
@@ -54,6 +56,11 @@ import { BrandLogoMark } from './BrandLogo';
 import { AdminAuthGate } from './admin/AdminAuthGate';
 import { AdminAutomationsTab } from './admin/AdminAutomationsTab';
 import { AdminOrderDrawer } from './admin/AdminOrderDrawer';
+import {
+  DeleteLoginConfirmModal,
+  ResetPasswordConfirmModal,
+  TempPasswordResultModal,
+} from './admin/CustomerAccountModals';
 
 type AdminTab =
   | 'overview'
@@ -108,6 +115,15 @@ export function AdminDashboard({
   const [selectedCustomer, setSelectedCustomer] = useState<CustomerRecord | null>(null);
   const [customerNotesDraft, setCustomerNotesDraft] = useState('');
   const [customerSaveNotice, setCustomerSaveNotice] = useState('');
+  const [customerActionNotice, setCustomerActionNotice] = useState('');
+  const [accountActionBusy, setAccountActionBusy] = useState(false);
+  const [accountActionError, setAccountActionError] = useState('');
+  const [resetConfirmCustomer, setResetConfirmCustomer] = useState<CustomerRecord | null>(null);
+  const [tempPasswordResult, setTempPasswordResult] = useState<{
+    customer: CustomerRecord;
+    temporaryPassword: string;
+  } | null>(null);
+  const [deleteLoginCustomer, setDeleteLoginCustomer] = useState<CustomerRecord | null>(null);
 
   const [serviceModalOpen, setServiceModalOpen] = useState(false);
   const [editingService, setEditingService] = useState<ServicePackage | null>(null);
@@ -236,7 +252,11 @@ export function AdminDashboard({
         c.phone,
         c.company,
         c.country,
-        c.hasAccount ? 'Registered' : 'Guest',
+        c.hasAccount
+          ? c.mustChangePassword
+            ? 'Password Reset Pending'
+            : 'Active Account'
+          : 'Guest / Unclaimed',
         c.totalOrders,
         c.totalSpent,
         c.notes,
@@ -301,6 +321,80 @@ export function AdminDashboard({
       setCustomerSaveNotice('Customer notes saved.');
     } catch (err) {
       setError(err instanceof Error ? err.message : 'Unable to save notes.');
+    }
+  }
+
+  function openResetPasswordModal(customer: CustomerRecord) {
+    setAccountActionError('');
+    setCustomerActionNotice('');
+    setResetConfirmCustomer(customer);
+  }
+
+  function openDeleteLoginModal(customer: CustomerRecord) {
+    setAccountActionError('');
+    setCustomerActionNotice('');
+    setDeleteLoginCustomer(customer);
+  }
+
+  async function handleConfirmResetPassword() {
+    if (!resetConfirmCustomer) return;
+    setAccountActionBusy(true);
+    setAccountActionError('');
+    try {
+      const res = await apiFetch<{
+        temporaryPassword: string;
+        customer: CustomerRecord;
+      }>(`/api/admin/customers/${resetConfirmCustomer.id}/reset-password`, {
+        method: 'POST',
+      });
+      setCustomers((prev) =>
+        prev.map((c) => (c.id === res.customer.id ? res.customer : c))
+      );
+      setSelectedCustomer((prev) =>
+        prev?.id === res.customer.id ? res.customer : prev
+      );
+      setResetConfirmCustomer(null);
+      setTempPasswordResult({
+        customer: res.customer,
+        temporaryPassword: res.temporaryPassword,
+      });
+      setCustomerActionNotice(
+        `Temporary password generated for ${res.customer.name}. Active sessions were invalidated.`
+      );
+    } catch (err) {
+      setAccountActionError(
+        err instanceof Error ? err.message : 'Unable to reset customer password.'
+      );
+    } finally {
+      setAccountActionBusy(false);
+    }
+  }
+
+  async function handleConfirmDeleteLogin() {
+    if (!deleteLoginCustomer) return;
+    setAccountActionBusy(true);
+    setAccountActionError('');
+    try {
+      const res = await apiFetch<{ customer: CustomerRecord }>(
+        `/api/admin/customers/${deleteLoginCustomer.id}/login`,
+        { method: 'DELETE' }
+      );
+      setCustomers((prev) =>
+        prev.map((c) => (c.id === res.customer.id ? res.customer : c))
+      );
+      setSelectedCustomer((prev) =>
+        prev?.id === res.customer.id ? res.customer : prev
+      );
+      setDeleteLoginCustomer(null);
+      setCustomerActionNotice(
+        `Login removed for ${res.customer.name}. Profile reverted to Guest / Unclaimed and all orders, payments, and messages were preserved.`
+      );
+    } catch (err) {
+      setAccountActionError(
+        err instanceof Error ? err.message : 'Unable to remove customer login.'
+      );
+    } finally {
+      setAccountActionBusy(false);
     }
   }
 
@@ -934,81 +1028,173 @@ export function AdminDashboard({
           </div>
         )}
 
-        {/* CUSTOMERS TAB */}
+        {/* CUSTOMERS / ACCOUNTS TAB */}
         {tab === 'customers' && (
           <div className="space-y-5">
-            <div className="relative w-full sm:w-80">
-              <Search className="absolute left-3 top-2.5 w-4 h-4 text-[#7c87a0]" />
-              <input
-                type="text"
-                value={customerSearch}
-                onChange={(e) => setCustomerSearch(e.target.value)}
-                placeholder="Search name, @username, email, phone…"
-                aria-label="Search customers"
-                className="w-full rounded-lg border border-[rgba(148,163,184,0.2)] bg-[#0e121c] pl-9 pr-3 py-2 text-sm text-[#f4f6fb] focus:border-[#7c3aed] focus:outline-none"
-              />
+            <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3">
+              <div className="relative w-full sm:w-80">
+                <Search className="absolute left-3 top-2.5 w-4 h-4 text-[#7c87a0]" />
+                <input
+                  type="text"
+                  value={customerSearch}
+                  onChange={(e) => setCustomerSearch(e.target.value)}
+                  placeholder="Search name, @username, email, phone…"
+                  aria-label="Search customers"
+                  className="w-full rounded-lg border border-[rgba(148,163,184,0.2)] bg-[#0e121c] pl-9 pr-3 py-2 text-sm text-[#f4f6fb] focus:border-[#7c3aed] focus:outline-none"
+                />
+              </div>
+              <div className="flex items-center gap-4 text-xs text-[#98a2b8]">
+                <span>
+                  Registered:{' '}
+                  <strong className="font-mono text-[#f4f6fb]">
+                    {customers.filter((c) => c.hasAccount).length}
+                  </strong>
+                </span>
+                <span>
+                  Guest / Unclaimed:{' '}
+                  <strong className="font-mono text-[#f4f6fb]">
+                    {customers.filter((c) => !c.hasAccount).length}
+                  </strong>
+                </span>
+                <span>
+                  Reset Pending:{' '}
+                  <strong className="font-mono text-[#fde68a]">
+                    {customers.filter((c) => c.hasAccount && c.mustChangePassword).length}
+                  </strong>
+                </span>
+              </div>
             </div>
 
+            {customerActionNotice && (
+              <div className="flex items-center justify-between gap-3 rounded-lg border border-[#34d399]/35 bg-[#0b201a]/60 px-4 py-2.5 text-xs text-[#a7f3d0]">
+                <span>{customerActionNotice}</span>
+                <button
+                  type="button"
+                  onClick={() => setCustomerActionNotice('')}
+                  aria-label="Dismiss notice"
+                  className="text-[#a7f3d0] hover:text-white cursor-pointer"
+                >
+                  <X className="w-3.5 h-3.5" />
+                </button>
+              </div>
+            )}
+
             <div className="grid grid-cols-1 xl:grid-cols-12 gap-6">
-              <div className="xl:col-span-8 rounded-xl border border-[rgba(148,163,184,0.14)] bg-[#0e121c] overflow-x-auto">
+              <div
+                className={`${
+                  selectedCustomer ? 'xl:col-span-8' : 'xl:col-span-12'
+                } rounded-xl border border-[rgba(148,163,184,0.14)] bg-[#0e121c] overflow-x-auto`}
+              >
                 <table className="w-full text-left text-xs">
                   <thead className="border-b border-[rgba(148,163,184,0.14)] text-[#7c87a0]">
                     <tr>
                       <th className="px-4 py-3 font-medium">Customer</th>
-                      <th className="px-4 py-3 font-medium">WhatsApp</th>
-                      <th className="px-4 py-3 font-medium">Company</th>
+                      <th className="px-4 py-3 font-medium">Username</th>
+                      <th className="px-4 py-3 font-medium">Email</th>
+                      <th className="px-4 py-3 font-medium">Account Status</th>
                       <th className="px-4 py-3 font-medium text-right">Orders</th>
-                      <th className="px-4 py-3 font-medium text-right">Lifetime Spend</th>
-                      <th className="px-4 py-3 font-medium text-right">Profile</th>
+                      <th className="px-4 py-3 font-medium text-right">Spend</th>
+                      <th className="px-4 py-3 font-medium text-right">Actions</th>
                     </tr>
                   </thead>
                   <tbody className="divide-y divide-[rgba(148,163,184,0.08)]">
-                    {filteredCustomers.map((c) => (
-                      <tr key={c.id} className="hover:bg-[#141928]">
-                        <td className="px-4 py-3">
-                          <p className="font-medium text-[#f4f6fb] whitespace-nowrap">
-                            {c.name}
-                            {c.username && (
-                              <span className="ml-2 font-mono text-[11px] text-[#c4b5fd]">
-                                @{c.username}
-                              </span>
-                            )}
-                          </p>
-                          <p className="text-[#7c87a0]">
-                            {c.email} · {c.hasAccount ? 'Account' : 'Guest'}
-                          </p>
-                        </td>
-                        <td className="px-4 py-3 font-mono text-[#d8def0] whitespace-nowrap">
-                          {c.phone}
-                        </td>
-                        <td className="px-4 py-3 text-[#98a2b8]">{c.company || '—'}</td>
-                        <td className="px-4 py-3 text-right font-mono tabular-nums text-[#f4f6fb]">
-                          {c.totalOrders}
-                        </td>
-                        <td className="px-4 py-3 text-right font-mono tabular-nums text-[#c4b5fd]">
-                          {formatCurrency(c.totalSpent)}
-                        </td>
-                        <td className="px-4 py-3 text-right">
-                          <button
-                            type="button"
-                            onClick={() => {
-                              setSelectedCustomer(c);
-                              setCustomerNotesDraft(c.notes || '');
-                              setCustomerSaveNotice('');
-                            }}
-                            className="text-[#93c5fd] hover:text-white font-medium cursor-pointer"
-                          >
-                            Inspect
-                          </button>
+                    {filteredCustomers.length === 0 ? (
+                      <tr>
+                        <td colSpan={7} className="py-10 text-center text-[#7c87a0]">
+                          No customer accounts match your search.
                         </td>
                       </tr>
-                    ))}
+                    ) : (
+                      filteredCustomers.map((c) => {
+                        const accountStatusLabel = c.hasAccount
+                          ? c.mustChangePassword
+                            ? 'Reset Pending'
+                            : 'Active Account'
+                          : 'Guest / Unclaimed';
+                        const accountStatusColor = c.hasAccount
+                          ? c.mustChangePassword
+                            ? 'text-[#fbbf24]'
+                            : 'text-[#34d399]'
+                          : 'text-[#98a2b8]';
+
+                        return (
+                          <tr key={c.id} className="hover:bg-[#141928]">
+                            <td className="px-4 py-3">
+                              <p className="font-medium text-[#f4f6fb] whitespace-nowrap">
+                                {c.name}
+                              </p>
+                              <p className="text-[11px] text-[#7c87a0] whitespace-nowrap">
+                                {c.company || c.phone}
+                              </p>
+                            </td>
+                            <td className="px-4 py-3 font-mono whitespace-nowrap">
+                              {c.username ? (
+                                <span className="text-[#c4b5fd]">@{c.username}</span>
+                              ) : (
+                                <span className="text-[#64748b]">—</span>
+                              )}
+                            </td>
+                            <td className="px-4 py-3 text-[#d8def0] whitespace-nowrap">
+                              {c.email}
+                            </td>
+                            <td className="px-4 py-3 whitespace-nowrap">
+                              <span className={`font-medium ${accountStatusColor}`}>
+                                {accountStatusLabel}
+                              </span>
+                            </td>
+                            <td className="px-4 py-3 text-right font-mono tabular-nums text-[#f4f6fb]">
+                              {c.totalOrders}
+                            </td>
+                            <td className="px-4 py-3 text-right font-mono tabular-nums text-[#c4b5fd] whitespace-nowrap">
+                              {formatCurrency(c.totalSpent)}
+                            </td>
+                            <td className="px-4 py-3 text-right whitespace-nowrap">
+                              <div className="inline-flex items-center justify-end gap-2">
+                                <button
+                                  type="button"
+                                  onClick={() => {
+                                    setSelectedCustomer(c);
+                                    setCustomerNotesDraft(c.notes || '');
+                                    setCustomerSaveNotice('');
+                                  }}
+                                  className="rounded-md border border-[rgba(148,163,184,0.2)] px-2.5 py-1 text-[11px] font-medium text-[#93c5fd] hover:border-[#7c3aed] hover:text-white cursor-pointer"
+                                >
+                                  Inspect
+                                </button>
+                                {c.hasAccount && (
+                                  <>
+                                    <button
+                                      type="button"
+                                      onClick={() => openResetPasswordModal(c)}
+                                      className="inline-flex items-center gap-1 rounded-md border border-[#7c3aed]/45 bg-[#1c1330]/70 px-2.5 py-1 text-[11px] font-medium text-[#c4b5fd] hover:bg-[#2a1c47] hover:text-white cursor-pointer"
+                                      title="Generate a one-time temporary password"
+                                    >
+                                      <KeyRound className="w-3 h-3" />
+                                      Reset Password
+                                    </button>
+                                    <button
+                                      type="button"
+                                      onClick={() => openDeleteLoginModal(c)}
+                                      className="inline-flex items-center gap-1 rounded-md border border-[#ef4444]/40 bg-[#2a1114]/60 px-2.5 py-1 text-[11px] font-medium text-[#fca5a5] hover:bg-[#3f161b] hover:text-white cursor-pointer"
+                                      title="Remove login credentials while keeping all CRM & order records"
+                                    >
+                                      <UserX className="w-3 h-3" />
+                                      Delete Login
+                                    </button>
+                                  </>
+                                )}
+                              </div>
+                            </td>
+                          </tr>
+                        );
+                      })
+                    )}
                   </tbody>
                 </table>
               </div>
 
-              <div className="xl:col-span-4 rounded-xl border border-[rgba(148,163,184,0.14)] bg-[#0e121c] p-5">
-                {selectedCustomer ? (
+              {selectedCustomer && (
+                <div className="xl:col-span-4 rounded-xl border border-[rgba(148,163,184,0.14)] bg-[#0e121c] p-5">
                   <div className="space-y-4">
                     <div className="flex items-start justify-between">
                       <div>
@@ -1017,7 +1203,7 @@ export function AdminDashboard({
                         </h3>
                         <p className="text-xs text-[#98a2b8]">
                           {selectedCustomer.company || 'Independent Client'} ·{' '}
-                          {selectedCustomer.country || 'Global'}
+                          {selectedCustomer.country || 'India'}
                         </p>
                       </div>
                       <button
@@ -1037,9 +1223,45 @@ export function AdminDashboard({
                       <p className="font-mono text-[#98a2b8]">{selectedCustomer.phone}</p>
                       <p className="text-[#7c87a0]">
                         Joined {formatDateShort(selectedCustomer.createdAt)} ·{' '}
-                        {selectedCustomer.hasAccount ? 'Registered Client Account' : 'Guest Checkout'}
+                        {selectedCustomer.hasAccount
+                          ? selectedCustomer.mustChangePassword
+                            ? 'Password Reset Pending'
+                            : 'Active Client Account'
+                          : 'Guest / Unclaimed'}
                       </p>
                     </div>
+
+                    <div className="space-y-2 rounded-lg border border-[rgba(148,163,184,0.14)] bg-[#090c14] p-3">
+                      <p className="text-[11px] font-semibold text-[#d8def0]">Account Access</p>
+                      {selectedCustomer.hasAccount ? (
+                        <div className="flex flex-col gap-2">
+                          <button
+                            type="button"
+                            onClick={() => openResetPasswordModal(selectedCustomer)}
+                            className="inline-flex w-full items-center justify-center gap-1.5 rounded-lg border border-[#7c3aed]/50 bg-[#1c1330]/80 px-3 py-2 text-xs font-medium text-[#c4b5fd] hover:bg-[#2a1c47] hover:text-white cursor-pointer"
+                          >
+                            <KeyRound className="w-3.5 h-3.5" />
+                            Reset Password
+                          </button>
+                          <button
+                            type="button"
+                            onClick={() => openDeleteLoginModal(selectedCustomer)}
+                            className="inline-flex w-full items-center justify-center gap-1.5 rounded-lg border border-[#ef4444]/40 bg-[#2a1114]/70 px-3 py-2 text-xs font-medium text-[#fca5a5] hover:bg-[#3f161b] hover:text-white cursor-pointer"
+                          >
+                            <UserX className="w-3.5 h-3.5" />
+                            Delete Login (Keep Orders)
+                          </button>
+                        </div>
+                      ) : (
+                        <p className="text-[11px] leading-relaxed text-[#98a2b8]">
+                          This profile has no active login credentials. The customer can create an
+                          account and reclaim their orders on{' '}
+                          <span className="font-mono text-[#c4b5fd]">/portal</span> using their
+                          order number and email.
+                        </p>
+                      )}
+                    </div>
+
                     <div>
                       <label htmlFor="crm-notes" className="block text-xs font-medium text-[#98a2b8] mb-1.5">
                         CRM Notes
@@ -1088,12 +1310,8 @@ export function AdminDashboard({
                       </div>
                     </div>
                   </div>
-                ) : (
-                  <p className="py-12 text-center text-xs text-[#7c87a0]">
-                    Select a customer row to inspect profile details, CRM notes, and purchase history.
-                  </p>
-                )}
-              </div>
+                </div>
+              )}
             </div>
           </div>
         )}
@@ -1455,6 +1673,41 @@ export function AdminDashboard({
             </div>
           </form>
         </div>
+      )}
+
+      {resetConfirmCustomer && (
+        <ResetPasswordConfirmModal
+          customer={resetConfirmCustomer}
+          busy={accountActionBusy}
+          error={accountActionError}
+          onCancel={() => {
+            setResetConfirmCustomer(null);
+            setAccountActionError('');
+          }}
+          onConfirm={handleConfirmResetPassword}
+        />
+      )}
+
+      {tempPasswordResult && (
+        <TempPasswordResultModal
+          customer={tempPasswordResult.customer}
+          temporaryPassword={tempPasswordResult.temporaryPassword}
+          onClose={() => setTempPasswordResult(null)}
+        />
+      )}
+
+      {deleteLoginCustomer && (
+        <DeleteLoginConfirmModal
+          customer={deleteLoginCustomer}
+          orderCount={orders.filter((o) => o.customerId === deleteLoginCustomer.id).length}
+          busy={accountActionBusy}
+          error={accountActionError}
+          onCancel={() => {
+            setDeleteLoginCustomer(null);
+            setAccountActionError('');
+          }}
+          onConfirm={handleConfirmDeleteLogin}
+        />
       )}
     </div>
   );
